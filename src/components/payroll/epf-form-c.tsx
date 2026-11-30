@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { EmployeeEntity, PayrollCalculationBreakdown } from '@/modules/payroll/domain/entities';
 import { fetchMonthlyRecordsAction } from '@/actions/payroll';
 import { generateEpfEtfData, exportToExcel } from '@/modules/payroll/domain/epf-etf-utils';
+import { PayrollMonthSelect, useSharedPayrollMonth } from './payroll-month-select';
 import {
   FileSpreadsheet,
   Calendar,
@@ -18,7 +19,7 @@ interface EpfFormCProps {
 }
 
 export function EpfFormC({ employees }: EpfFormCProps) {
-  const [month, setMonth] = useState<string>('October 2026');
+  const [month, setMonth] = useSharedPayrollMonth();
   const [viewMode, setViewMode] = useState<'formC' | 'excelReturn'>('formC');
   const [savedRecords, setSavedRecords] = useState<Record<string, PayrollCalculationBreakdown>>({});
   const [loading, setLoading] = useState<boolean>(false);
@@ -176,19 +177,8 @@ export function EpfFormC({ employees }: EpfFormCProps) {
             {/* Month Selector */}
             <div className="flex items-center gap-2 bg-white/10 backdrop-blur-sm px-3.5 py-2 rounded-xl border border-white/15 text-xs font-semibold text-white">
               <Calendar className="w-4 h-4 text-indigo-300" />
-              <span className="text-slate-300">Month:</span>
-              <select
-                value={month}
-                onChange={(e) => setMonth(e.target.value)}
-                className="bg-transparent border-none text-white font-bold focus:outline-hidden cursor-pointer"
-              >
-                <option value="October 2026" className="text-slate-900">October 2026</option>
-                <option value="September 2026" className="text-slate-900">September 2026</option>
-                <option value="August 2026" className="text-slate-900">August 2026</option>
-                <option value="July 2026" className="text-slate-900">July 2026</option>
-                <option value="November 2026" className="text-slate-900">November 2026</option>
-                <option value="December 2026" className="text-slate-900">December 2026</option>
-              </select>
+              <span className="text-slate-300">Period:</span>
+              <PayrollMonthSelect value={month} onChange={setMonth} variant="dark" />
             </div>
 
             {/* Action Buttons */}

@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { EmployeeEntity, PayrollCalculationBreakdown } from '@/modules/payroll/domain/entities';
 import { calculateSalaryForEmployee } from '@/modules/payroll/domain/calculator';
 import { fetchSalaryRecordAction } from '@/actions/payroll';
+import { PayrollMonthSelect, useSharedPayrollMonth } from './payroll-month-select';
 import { Printer, ArrowLeft, User, Calendar, Loader2 } from 'lucide-react';
 
 interface SinhalaPayslipProps {
@@ -16,7 +17,7 @@ export function SinhalaPayslip({ initialRecord, employees, onBack }: SinhalaPays
   const [selectedEmpId, setSelectedEmpId] = useState<string>(
     initialRecord?.employeeId || employees[0]?.id || ''
   );
-  const [month, setMonth] = useState<string>(initialRecord?.month || 'October 2026');
+  const [month, setMonth] = useSharedPayrollMonth(initialRecord?.month);
   const [record, setRecord] = useState<PayrollCalculationBreakdown | null>(initialRecord || null);
   const [loading, setLoading] = useState(false);
 
@@ -127,19 +128,9 @@ export function SinhalaPayslip({ initialRecord, employees, onBack }: SinhalaPays
             </select>
           </div>
 
-          <div className="flex items-center gap-2 bg-slate-50 p-1.5 rounded-lg border border-slate-200">
-            <Calendar className="w-4 h-4 text-slate-400 ml-1" />
-            <select
-              value={month}
-              onChange={(e) => setMonth(e.target.value)}
-              className="text-xs font-semibold bg-transparent border-none text-slate-800 focus:outline-hidden"
-            >
-              <option value="October 2026">October 2026 (ඔක්තෝබර්)</option>
-              <option value="September 2026">September 2026 (සැප්තැම්බර්)</option>
-              <option value="November 2026">November 2026 (නොවැම්බර්)</option>
-              <option value="December 2026">December 2026 (දෙසැම්බර්)</option>
-              <option value="August 2026">August 2026 (අගෝස්තු)</option>
-            </select>
+          <div className="flex items-center gap-2 bg-slate-50 p-1.5 rounded-lg border border-slate-200 min-w-[230px]">
+            <Calendar className="w-4 h-4 text-slate-400 ml-1 shrink-0" />
+            <PayrollMonthSelect value={month} onChange={setMonth} variant="light" showSinhala />
           </div>
 
           <button

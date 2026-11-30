@@ -6,7 +6,11 @@ export interface MonthlyChartPoint {
   ym: string;
   label: string;
   received: number;
+  receivedLKR: number;
+  receivedUSD: number;
   pending: number;
+  pendingLKR: number;
+  pendingUSD: number;
   expectedRevenue: number;
   salaries: number;
   cogsOpex: number;
@@ -44,6 +48,13 @@ function formatAxisLKR(val: number): string {
 
 function formatFullLKR(val: number): string {
   return `LKR ${Math.round(val).toLocaleString()}`;
+}
+
+function formatExactCurrency(val: number, cur: 'LKR' | 'USD'): string {
+  return `${cur} ${Number(val || 0).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 }
 
 export function PnlComboChart({ data, activeMonth, animationKey }: PnlComboChartProps) {
@@ -300,12 +311,12 @@ export function PnlComboChart({ data, activeMonth, animationKey }: PnlComboChart
           })}
         </svg>
 
-        {/* Floating Glassmorphism Tooltip */}
+        {/* Floating Glassmorphism Tooltip — Offset past Y-axis labels & shows LKR + USD separately */}
         {hoveredPoint && hoveredIdx !== null && (
           <div
-            className="pointer-events-none absolute top-4 z-20 w-64 rounded-2xl bg-slate-900/95 backdrop-blur-md text-white p-3.5 shadow-xl border border-white/10 text-xs transition-all duration-150"
+            className="pointer-events-none absolute top-3 z-20 w-72 rounded-2xl bg-slate-900/95 backdrop-blur-md text-white p-3.5 shadow-xl border border-white/10 text-xs transition-all duration-150"
             style={{
-              left: hoveredIdx >= data.length / 2 ? '16px' : undefined,
+              left: hoveredIdx >= data.length / 2 ? '84px' : undefined,
               right: hoveredIdx < data.length / 2 ? '16px' : undefined,
             }}
           >
@@ -323,26 +334,46 @@ export function PnlComboChart({ data, activeMonth, animationKey }: PnlComboChart
                   : '0.0% Margin'}
               </span>
             </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 text-slate-300">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400" />
+            <div className="space-y-2">
+              <div className="rounded-xl bg-white/5 px-2.5 py-1.5 space-y-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-300">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
                   Received Income
-                </span>
-                <span className="font-bold tabular-nums text-emerald-300">
-                  {formatFullLKR(hoveredPoint.received)}
-                </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] pl-3.5">
+                  <span className="text-slate-400 font-semibold">LKR Income</span>
+                  <span className="font-extrabold tabular-nums text-white">
+                    {formatExactCurrency(hoveredPoint.receivedLKR, 'LKR')}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] pl-3.5">
+                  <span className="text-blue-300 font-semibold">USD Income</span>
+                  <span className="font-extrabold tabular-nums text-emerald-300">
+                    {formatExactCurrency(hoveredPoint.receivedUSD, 'USD')}
+                  </span>
+                </div>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 text-slate-300">
-                  <span className="w-2 h-2 rounded-full bg-blue-400" />
+
+              <div className="rounded-xl bg-white/5 px-2.5 py-1.5 space-y-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-blue-300">
+                  <span className="w-2 h-2 rounded-full bg-blue-400 shrink-0" />
                   Pending Receivable
-                </span>
-                <span className="font-bold tabular-nums text-blue-300">
-                  {formatFullLKR(hoveredPoint.pending)}
-                </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] pl-3.5">
+                  <span className="text-slate-400 font-semibold">LKR Pending</span>
+                  <span className="font-extrabold tabular-nums text-white">
+                    {formatExactCurrency(hoveredPoint.pendingLKR, 'LKR')}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] pl-3.5">
+                  <span className="text-blue-300 font-semibold">USD Pending</span>
+                  <span className="font-extrabold tabular-nums text-blue-300">
+                    {formatExactCurrency(hoveredPoint.pendingUSD, 'USD')}
+                  </span>
+                </div>
               </div>
-              <div className="flex items-center justify-between">
+
+              <div className="flex items-center justify-between px-1">
                 <span className="flex items-center gap-1.5 text-slate-300">
                   <span className="w-2 h-2 rounded-full bg-rose-400" />
                   Staff Salaries
@@ -351,7 +382,7 @@ export function PnlComboChart({ data, activeMonth, animationKey }: PnlComboChart
                   {formatFullLKR(hoveredPoint.salaries)}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between px-1">
                 <span className="flex items-center gap-1.5 text-slate-300">
                   <span className="w-2 h-2 rounded-full bg-amber-400" />
                   COGS &amp; OPEX
@@ -360,8 +391,8 @@ export function PnlComboChart({ data, activeMonth, animationKey }: PnlComboChart
                   {formatFullLKR(hoveredPoint.cogsOpex)}
                 </span>
               </div>
-              <div className="flex items-center justify-between pt-1.5 mt-1.5 border-t border-white/10">
-                <span className="font-bold text-slate-200">Net Profit</span>
+              <div className="flex items-center justify-between pt-1.5 mt-1 border-t border-white/10 px-1">
+                <span className="font-bold text-slate-200">Net Profit (LKR Equiv.)</span>
                 <span
                   className={`font-black tabular-nums ${
                     hoveredPoint.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'

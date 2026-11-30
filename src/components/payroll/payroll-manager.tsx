@@ -31,6 +31,10 @@ import {
   FinancialManagement,
   type FinanceSubTab,
 } from '@/components/finance/financial-management';
+import {
+  FactoryExpensesManagement,
+  type ExpensesSubTab,
+} from '@/components/finance/factory-expenses-management';
 import { EmployeeCrud } from './employee-crud';
 import { SalaryCalculator } from './salary-calculator';
 import { PayslipPrintManager } from './payslip-print-manager';
@@ -66,6 +70,7 @@ import {
   Truck,
   PlusCircle,
   PackagePlus,
+  Receipt,
 } from 'lucide-react';
 
 export interface PayrollManagerSessionInfo {
@@ -129,6 +134,7 @@ export function PayrollManager({
   const [qualitySubTab, setQualitySubTab] = useState<QualitySubTab>('checkingEditor');
   const [billingSubTab, setBillingSubTab] = useState<BillingWorkspaceTab>('invoices');
   const [financeSubTab, setFinanceSubTab] = useState<FinanceSubTab>('dashboard');
+  const [expensesSubTab, setExpensesSubTab] = useState<ExpensesSubTab>('cogs');
   const [adminSubTab, setAdminSubTab] = useState<'users' | 'requests' | 'audit'>('users');
 
   const toggleMenu = (key: string) => {
@@ -217,6 +223,14 @@ export function PayrollManager({
         icon: Boxes,
       },
       {
+        id: 'expenses',
+        section: 'overview',
+        label: 'Factory Expenses & Bills',
+        subtitle: 'Material Purchases (COGS) & Utility Bills Ledger',
+        badge: 'Live',
+        icon: Receipt,
+      },
+      {
         id: 'production',
         section: 'overview',
         label: 'Production Management',
@@ -261,7 +275,7 @@ export function PayrollManager({
         id: 'finance',
         section: 'overview',
         label: 'Financial Governance',
-        subtitle: 'P&L, Revenue, Payroll, COGS & OPEX',
+        subtitle: 'P&L, Invoice Revenue & Payroll Governance',
         icon: Landmark,
       },
     ],
@@ -737,10 +751,40 @@ export function PayrollManager({
                 ],
               },
               {
+                key: 'expenses',
+                allowed: allowedSet.has('expenses') || allowedSet.has('finance'),
+                title: 'Factory Expenses & Bills',
+                subtitle: 'Material Purchases (COGS) & Utility Bills',
+                icon: Receipt,
+                isActive: activeTab === 'expenses',
+                subItems: [
+                  {
+                    id: 'exp-cogs',
+                    label: 'Material Purchases (COGS)',
+                    icon: Boxes,
+                    isSelected: activeTab === 'expenses' && expensesSubTab === 'cogs',
+                    onSelect: () => {
+                      setActiveTab('expenses');
+                      setExpensesSubTab('cogs');
+                    },
+                  },
+                  {
+                    id: 'exp-opex',
+                    label: 'Utility & Bills Ledger (OPEX)',
+                    icon: FileText,
+                    isSelected: activeTab === 'expenses' && expensesSubTab === 'expense',
+                    onSelect: () => {
+                      setActiveTab('expenses');
+                      setExpensesSubTab('expense');
+                    },
+                  },
+                ],
+              },
+              {
                 key: 'finance',
                 allowed: allowedSet.has('finance'),
                 title: 'Financial Governance',
-                subtitle: 'P&L, Revenue, Salaries, COGS & OPEX',
+                subtitle: 'P&L, Invoice Revenue & Staff Salaries',
                 icon: Landmark,
                 isActive: activeTab === 'finance',
                 subItems: [
@@ -756,7 +800,7 @@ export function PayrollManager({
                   },
                   {
                     id: 'fin-revenue',
-                    label: 'Machine Revenue',
+                    label: 'Invoice & Revenue',
                     icon: Cpu,
                     isSelected: activeTab === 'finance' && financeSubTab === 'revenue',
                     onSelect: () => {
@@ -772,26 +816,6 @@ export function PayrollManager({
                     onSelect: () => {
                       setActiveTab('finance');
                       setFinanceSubTab('salary');
-                    },
-                  },
-                  {
-                    id: 'fin-cogs',
-                    label: 'Material Cost (COGS)',
-                    icon: Building2,
-                    isSelected: activeTab === 'finance' && financeSubTab === 'cogs',
-                    onSelect: () => {
-                      setActiveTab('finance');
-                      setFinanceSubTab('cogs');
-                    },
-                  },
-                  {
-                    id: 'fin-expense',
-                    label: 'OPEX & Bills Ledger',
-                    icon: FileText,
-                    isSelected: activeTab === 'finance' && financeSubTab === 'expense',
-                    onSelect: () => {
-                      setActiveTab('finance');
-                      setFinanceSubTab('expense');
                     },
                   },
                 ],
@@ -1160,6 +1184,7 @@ export function PayrollManager({
                 employees={employees}
                 productionBundle={productionBundle}
                 qualityBundle={qualityBundle}
+                allowedModules={allowedModules}
                 onNavigate={(tab) => {
                   if (
                     tab === 'employees' ||
@@ -1168,6 +1193,9 @@ export function PayrollManager({
                     tab === 'salarySheet'
                   ) {
                     setPayrollOpen(true);
+                  }
+                  if (tab === 'adminUsers') {
+                    setAdminSubTab('requests');
                   }
                   setActiveTab(tab);
                 }}
@@ -1316,12 +1344,24 @@ export function PayrollManager({
             </div>
           )}
 
+          {activeTab === 'expenses' &&
+            (allowedSet.has('expenses') || allowedSet.has('finance')) && (
+              <div role="tabpanel" aria-labelledby={`${tabIdPrefix}-desktop-expenses`}>
+                <FactoryExpensesManagement externalSubTab={expensesSubTab} />
+              </div>
+            )}
+
           {activeTab === 'finance' && allowedSet.has('finance') && (
             <div role="tabpanel" aria-labelledby={`${tabIdPrefix}-desktop-finance`}>
               <FinancialManagement
                 productionStyles={productionBundle.styles}
                 productionMachines={productionBundle.machines}
                 externalSubTab={financeSubTab}
+                onOpenExpensesTab={(tab) => {
+                  setActiveTab('expenses');
+                  setExpensesSubTab(tab);
+                  setOpenMenus((prev) => ({ ...prev, expenses: true }));
+                }}
               />
             </div>
           )}

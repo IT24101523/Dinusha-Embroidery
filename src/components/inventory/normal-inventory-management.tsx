@@ -3,6 +3,11 @@
 import React, { useState, useEffect, useMemo, useId } from 'react';
 import { EmployeeEntity } from '@/modules/payroll/domain/entities';
 import { MachineEntity, StyleMasterEntity } from '@/actions/production';
+import { createFinanceCogsAction } from '@/actions/finance';
+import {
+  fetchInventoryCloudAction,
+  saveInventoryCloudAction,
+} from '@/actions/operations-cloud';
 import {
   Boxes,
   FileText,
@@ -242,13 +247,50 @@ export function NormalInventoryManagement({
     return [];
   });
 
+  const [cloudSynced, setCloudSynced] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetchInventoryCloudAction()
+      .then((res) => {
+        if (!active || !res.success || !res.cloudReady || !res.data) return;
+        const cloudItems = (res.data.items || []) as NormalInventoryItem[];
+        const cloudLogs = (res.data.logs || []) as NormalInventoryLog[];
+        setItems((prev) => {
+          const map = new Map<number, NormalInventoryItem>();
+          cloudItems.forEach((x) => map.set(x.id, x));
+          prev.forEach((x) => {
+            if (!map.has(x.id)) map.set(x.id, x);
+          });
+          return Array.from(map.values());
+        });
+        setLogs((prev) => {
+          const map = new Map<number, NormalInventoryLog>();
+          cloudLogs.forEach((x) => map.set(x.id, x));
+          prev.forEach((x) => {
+            if (!map.has(x.id)) map.set(x.id, x);
+          });
+          return Array.from(map.values()).sort((a, b) => b.id - a.id);
+        });
+        setCloudSynced(true);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_ITEMS_KEY, JSON.stringify(items));
     } catch {
       // Ignore storage errors
     }
-  }, [items]);
+    if (cloudSynced) {
+      saveInventoryCloudAction({ items, logs }).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, cloudSynced]);
 
   useEffect(() => {
     try {
@@ -256,7 +298,11 @@ export function NormalInventoryManagement({
     } catch {
       // Ignore storage errors
     }
-  }, [logs]);
+    if (cloudSynced) {
+      saveInventoryCloudAction({ items, logs }).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [logs, cloudSynced]);
 
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
@@ -301,6 +347,7 @@ export function NormalInventoryManagement({
   // Bulk Restock & Threshold Update form
   const [restockItemId, setRestockItemId] = useState<number>(0);
   const [restockQty, setRestockQty] = useState<number>(0);
+  const [restockCostLkr, setRestockCostLkr] = useState<string>('');
   const [restockRemarks, setRestockRemarks] = useState('');
   const [editThresholdValue, setEditThresholdValue] = useState<number>(5);
 
@@ -493,10 +540,52 @@ export function NormalInventoryManagement({
     };
 
     setLogs((prev) => [newLog, ...prev]);
+
+    const parsedCost = Math.round((parseFloat(restockCostLkr) || 0) * 100) / 100;
+    if (parsedCost > 0) {
+      const cogsCategory =
+        target.category === 'Thread Cone'
+          ? 'Embroidery Threads'
+          : target.category === 'Backing' || target.category === 'Double Side'
+          ? 'Backing & Stabilizers'
+          : target.category === 'Bobbin'
+          ? 'Bobbins & Needles'
+          : 'Other Direct Materials';
+      const cogsDesc = `${target.itemName} (${target.codeOrColor}) +${qty} ${target.unit}${
+        restockRemarks.trim() ? ` — ${restockRemarks.trim()}` : ''
+      }`;
+      createFinanceCogsAction({
+        date: todayStr,
+        category: cogsCategory,
+        desc: cogsDesc,
+        amount: parsedCost,
+      })
+        .then((res) => {
+          try {
+            const raw = window.localStorage.getItem('dinusha_cogs_logs_v3');
+            const arr = raw ? JSON.parse(raw) : [];
+            const entry = res.data || {
+              id: `cogs-inv-${Date.now()}`,
+              date: todayStr,
+              category: cogsCategory,
+              desc: cogsDesc,
+              amount: parsedCost,
+            };
+            window.localStorage.setItem('dinusha_cogs_logs_v3', JSON.stringify([entry, ...arr]));
+          } catch {
+            // ignore
+          }
+        })
+        .catch(() => {});
+    }
+
     setRestockQty(0);
+    setRestockCostLkr('');
     setRestockRemarks('');
     showSuccess(
-      `Added +${qty} ${target.unit} to "${target.itemName}". New stock: ${updatedBalance} ${target.unit}.`
+      `Added +${qty} ${target.unit} to "${target.itemName}". New stock: ${updatedBalance} ${target.unit}.${
+        parsedCost > 0 ? ` Auto-logged LKR ${parsedCost.toLocaleString()} to Factory Expenses (COGS)!` : ''
+      }`
     );
     setSubTab('inventory');
   };
@@ -1694,6 +1783,25 @@ export function NormalInventoryManagement({
                       value={restockRemarks}
                       onChange={(e) => setRestockRemarks(e.target.value)}
                       className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-semibold"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor={`${uid}-restock-cost`}
+                      className="block text-xs font-bold text-amber-800 mb-1"
+                    >
+                      Total Purchase Cost in LKR (Optional — Auto-adds to Factory Expenses COGS)
+                    </label>
+                    <input
+                      id={`${uid}-restock-cost`}
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="e.g. 18500.00 (leave empty if already entered)"
+                      value={restockCostLkr}
+                      onChange={(e) => setRestockCostLkr(e.target.value)}
+                      className="w-full bg-amber-50/60 border border-amber-300 rounded-xl p-2.5 text-xs font-mono font-bold text-amber-900 outline-none focus:border-amber-500"
                     />
                   </div>
                 </div>

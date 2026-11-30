@@ -786,6 +786,25 @@ export function ProductionManagement({
     [draftSizes]
   );
 
+  const THREAD_WASTAGE_MULTIPLIER = 1.25;
+
+  const totalReqCones = useMemo(
+    () =>
+      draftParts.reduce(
+        (partSum, part) =>
+          partSum +
+          part.threads.reduce(
+            (threadSum, thread) =>
+              threadSum +
+              (thread.mLen * THREAD_WASTAGE_MULTIPLIER * part.qty) /
+                (thread.cLen || 5000),
+            0
+          ),
+        0
+      ),
+    [draftParts]
+  );
+
   // Ensure draft parts use an actual registered needle when stockNeedles loads
   useEffect(() => {
     if (needleSpecOptions.length > 0) {
@@ -4748,13 +4767,22 @@ export function ProductionManagement({
         <div className="space-y-6 print:hidden">
           <div className="bg-white p-6 rounded-2xl shadow-xs border border-slate-200">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
-              <h3
-                id={`${uid}-style-form-title`}
-                className="font-extrabold text-sm uppercase text-slate-600 flex items-center gap-2"
-              >
-                <Layers className="w-4 h-4 text-persian-500" />
-                {editingStyleId ? 'Edit Master Style Hierarchy' : 'Register Master Style Hierarchy'}
-              </h3>
+              <div className="flex flex-wrap items-center gap-3">
+                <h3
+                  id={`${uid}-style-form-title`}
+                  className="font-extrabold text-sm uppercase text-slate-600 flex items-center gap-2"
+                >
+                  <Layers className="w-4 h-4 text-persian-500" />
+                  {editingStyleId ? 'Edit Master Style Hierarchy' : 'Register Master Style Hierarchy'}
+                </h3>
+                <span
+                  title="Sum of required cones across all parts (Mach. Len × 1.25 × Part Qty ÷ Cone Size)"
+                  className="px-3 py-1 rounded-full text-xs font-extrabold border bg-persian-50 text-persian-800 border-persian-200 inline-flex items-center gap-1.5 font-mono"
+                >
+                  <span>Total Req. Cones ({draftParts.length} {draftParts.length === 1 ? 'Part' : 'Parts'}):</span>
+                  <span className="text-persian-900 font-black">{totalReqCones.toFixed(2)}</span>
+                </span>
+              </div>
               <span className="text-xs text-slate-500">
                 Needle Spec is synced with Needle Stock Directory • Client is synced with Company CRUD
               </span>
@@ -5114,6 +5142,9 @@ export function ProductionManagement({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-3 py-1.5 rounded-lg text-xs font-extrabold border bg-persian-50 text-persian-800 border-persian-200 font-mono">
+                      All Parts Total: {totalReqCones.toFixed(2)} Cones
+                    </span>
                     {draftParts.length > 1 && (
                       <button
                         type="button"
@@ -5273,7 +5304,7 @@ export function ProductionManagement({
                           <tbody>
                             {part.threads.map((thread, tIdx) => {
                               const reqCones = (
-                                (thread.mLen * 1.5 * part.qty * (styleQty || 0)) /
+                                (thread.mLen * THREAD_WASTAGE_MULTIPLIER * part.qty) /
                                 (thread.cLen || 5000)
                               ).toFixed(2);
                               return (

@@ -10,6 +10,7 @@ export type ErpModuleId =
   | 'epf'
   | 'needle'
   | 'inventory'
+  | 'expenses'
   | 'production'
   | 'styleInOut'
   | 'quality'
@@ -35,7 +36,7 @@ export const ALL_ERP_MODULES: ErpModuleMeta[] = [
     id: 'finance',
     label: 'Financial Governance',
     category: 'Core',
-    description: 'P&L, Machine Revenue, Payroll, COGS & OPEX',
+    description: 'P&L, Invoice & Machine Revenue, and Payroll Governance',
   },
   {
     id: 'employees',
@@ -86,6 +87,12 @@ export const ALL_ERP_MODULES: ErpModuleMeta[] = [
     description: 'Backing, Double Side, Bobbin, Thread Cone & Low Stock Control',
   },
   {
+    id: 'expenses',
+    label: 'Factory Expenses & Bills',
+    category: 'Operations',
+    description: 'Material Purchases (COGS), Utility Bills & Overhead Ledger',
+  },
+  {
     id: 'production',
     label: 'Production Management',
     category: 'Operations',
@@ -131,6 +138,7 @@ export const ROLE_DEFAULT_MODULES: Record<UserRole, ErpModuleId[]> = {
   CEO: [
     'dashboard',
     'finance',
+    'expenses',
     'employees',
     'calculator',
     'printManager',
@@ -146,6 +154,7 @@ export const ROLE_DEFAULT_MODULES: Record<UserRole, ErpModuleId[]> = {
   ],
   FACTORY_MANAGER: [
     'dashboard',
+    'expenses',
     'employees',
     'needle',
     'inventory',
@@ -164,6 +173,7 @@ export const ROLE_DEFAULT_MODULES: Record<UserRole, ErpModuleId[]> = {
     'epf',
     'needle',
     'inventory',
+    'expenses',
   ],
   PRODUCTION_MANAGER: ['dashboard', 'inventory', 'production', 'styleInOut', 'quotations'],
   QUALITY_MANAGER: ['dashboard', 'styleInOut', 'quality'],
@@ -190,6 +200,9 @@ export function resolveAllowedModules(
       !filtered.includes('styleInOut')
     ) {
       filtered.push('styleInOut');
+    }
+    if (role === 'HR_NEEDLE_MANAGER' && !filtered.includes('expenses')) {
+      filtered.push('expenses');
     }
     if (filtered.length > 0) return filtered;
   }

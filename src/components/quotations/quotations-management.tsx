@@ -13,10 +13,12 @@ import {
   saveBillingCustomerAction,
   saveBillingInvoiceAction,
   saveBillingQuoteAction,
+  syncLocalBillingToCloudAction,
   type BillingCatalogItem,
   type BillingCustomer,
   type BillingInvoice,
   type BillingLineItem,
+  type BillingPaymentRecord,
   type BillingQuote,
   type InvoiceStatusType,
   type QuoteStatusType,
@@ -29,13 +31,16 @@ import {
   type ErpApprovalRequestEntity,
 } from '@/actions/admin-users';
 import { LOCAL_APPROVAL_REQUESTS_KEY } from '@/components/admin/admin-user-management';
-import { DocumentPreviewModal } from './invoice-pdf-preview';
+import { DocumentPreviewModal, type NewInvoicePaymentInput } from './invoice-pdf-preview';
+import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
 import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
   Clock,
   Cloud,
+  Download,
   Eye,
   FileCheck2,
   FilePlus2,
@@ -87,8 +92,16 @@ const WEB_STATUS_BADGE: Record<QuotationStatus, string> = {
   Archived: 'bg-slate-100 text-slate-600 border-slate-200',
 };
 
-function formatLKR(amount: number): string {
-  return `LKR ${Number(amount || 0).toLocaleString(undefined, {
+type BillingCurrency = 'LKR' | 'USD' | 'EUR' | 'GBP';
+
+function normalizeBillingCurrency(raw?: string | null): BillingCurrency {
+  const upper = String(raw || 'LKR').trim().toUpperCase();
+  if (upper === 'USD' || upper === 'EUR' || upper === 'GBP') return upper;
+  return 'LKR';
+}
+
+function formatMoney(amount: number, currency = 'LKR'): string {
+  return `${currency} ${Number(amount || 0).toLocaleString(undefined, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -137,6 +150,7 @@ export function QuotationsManagement({
   productionBundle,
   qualityBundle,
   externalSubTab,
+  userRole,
   onOpenCustomerRegistration,
 }: QuotationsManagementProps) {
   const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
@@ -189,6 +203,7 @@ export function QuotationsManagement({
   const [salesperson, setSalesperson] = useState('');
   const [subject, setSubject] = useState('');
   const [docStatus, setDocStatus] = useState<string>('DRAFT');
+  const [docCurrency, setDocCurrency] = useState<'LKR' | 'USD' | 'EUR' | 'GBP'>('LKR');
   const [lineItems, setLineItems] = useState<BillingLineItem[]>([createEmptyLineItem()]);
   const [discountValue, setDiscountValue] = useState<number>(0);
   const [discountType, setDiscountType] = useState<'PERCENT' | 'AMOUNT'>('PERCENT');
@@ -319,25 +334,54 @@ export function QuotationsManagement({
           .filter(Boolean)
       );
 
+      const localCusts = safeReadLocal<BillingCustomer[]>(STORAGE_KEYS.customers, []);
+      const localItems = safeReadLocal<BillingCatalogItem[]>(STORAGE_KEYS.items, []);
+      const localQuotes = safeReadLocal<BillingQuote[]>(STORAGE_KEYS.quotes, []);
+      const localInvs = safeReadLocal<BillingInvoice[]>(STORAGE_KEYS.invoices, []);
+
       if (res.success && res.data && res.data.cloudReady) {
         setCloudReady(true);
-        setCustomCustomers(res.data.customers);
-        setCustomItems(res.data.items);
-        setQuotes(res.data.quotes);
-        setInvoices(
-          res.data.invoices.filter(
-            (inv) =>
-              !approvedDeleteIds.has(inv.id) && !approvedDeleteIds.has(inv.invoiceNumber)
-          )
+        const mergeById = <T extends { id: string }>(cloudArr: T[], locArr: T[]): T[] => {
+          const map = new Map<string, T>();
+          cloudArr.forEach((x) => map.set(x.id, x));
+          locArr.forEach((x) => {
+            if (!map.has(x.id)) map.set(x.id, x);
+          });
+          return Array.from(map.values());
+        };
+        const mergedCusts = mergeById(res.data.customers, localCusts);
+        const mergedItems = mergeById(res.data.items, localItems);
+        const mergedQuotes = mergeById(res.data.quotes, localQuotes);
+        const mergedInvs = mergeById(res.data.invoices, localInvs).filter(
+          (inv) =>
+            !approvedDeleteIds.has(inv.id) && !approvedDeleteIds.has(inv.invoiceNumber)
         );
+
+        setCustomCustomers(mergedCusts);
+        setCustomItems(mergedItems);
+        setQuotes(mergedQuotes);
+        setInvoices(mergedInvs);
+
+        if (
+          mergedInvs.length > res.data.invoices.length ||
+          mergedQuotes.length > res.data.quotes.length ||
+          mergedCusts.length > res.data.customers.length ||
+          mergedItems.length > res.data.items.length
+        ) {
+          syncLocalBillingToCloudAction({
+            customers: mergedCusts,
+            items: mergedItems,
+            quotes: mergedQuotes,
+            invoices: mergedInvs,
+          }).catch(() => {});
+        }
       } else {
         setCloudReady(false);
-        setCustomCustomers(safeReadLocal(STORAGE_KEYS.customers, []));
-        setCustomItems(safeReadLocal(STORAGE_KEYS.items, []));
-        setQuotes(safeReadLocal(STORAGE_KEYS.quotes, []));
-        const storedInvs = safeReadLocal<BillingInvoice[]>(STORAGE_KEYS.invoices, []);
+        setCustomCustomers(localCusts);
+        setCustomItems(localItems);
+        setQuotes(localQuotes);
         setInvoices(
-          storedInvs.filter(
+          localInvs.filter(
             (inv) =>
               !approvedDeleteIds.has(inv.id) && !approvedDeleteIds.has(inv.invoiceNumber)
           )
@@ -435,6 +479,22 @@ export function QuotationsManagement({
     return map;
   }, [productionBundle, qualityBundle]);
 
+  // Styles belonging to the currently selected Customer / Company in the Invoice/Quote editor
+  const selectedCustomerStyles = useMemo(() => {
+    const allStyles = productionBundle?.styles || [];
+    const targetName = (companyName || customerName || '').trim().toLowerCase();
+    const rawCompId = customerId.startsWith('erp-comp-')
+      ? customerId.slice('erp-comp-'.length)
+      : '';
+    if (!targetName && !rawCompId) return [];
+
+    return allStyles.filter((st) => {
+      if (rawCompId && st.clientId && st.clientId === rawCompId) return true;
+      if (targetName && st.company.trim().toLowerCase() === targetName) return true;
+      return false;
+    });
+  }, [productionBundle?.styles, companyName, customerName, customerId]);
+
   // Merged Customers (ERP Partner Companies + Custom Customers)
   const allCustomers: BillingCustomer[] = useMemo(() => {
     const map = new Map<string, BillingCustomer>();
@@ -471,13 +531,14 @@ export function QuotationsManagement({
   const allCatalogItems: BillingCatalogItem[] = useMemo(() => {
     const list: BillingCatalogItem[] = [];
     styleTelemetryMap.forEach((st) => {
+      const styleCur = normalizeBillingCurrency(st.currency);
       list.push({
-        id: `style-${st.code}`,
-        name: `${st.code} — ${st.name}`,
+        id: `style-${st.code || st.name}`,
+        name: st.code ? `${st.code} — ${st.name}` : st.name,
         sku: st.code,
         description: `Company: ${st.company} • Order: ${st.orderQty} pcs • Prod: ${st.producedQty} pcs`,
-        rate: st.unitPriceLkr,
-        currency: 'LKR',
+        rate: st.rawPrice > 0 ? st.rawPrice : st.unitPriceLkr,
+        currency: styleCur,
         unit: 'pcs',
         source: 'PRODUCTION_STYLE',
         defaultOrderQty: st.orderQty,
@@ -491,24 +552,43 @@ export function QuotationsManagement({
     return list;
   }, [styleTelemetryMap, customItems]);
 
-  // Receivables per customer
+  // Receivables per customer (separated by currency so LKR and USD are never mixed)
   const customerReceivables = useMemo(() => {
-    const recMap = new Map<string, number>();
+    const recMap = new Map<string, Record<string, number>>();
     invoices.forEach((inv) => {
       if (inv.status === 'VOID') return;
+      const bal = Math.max(0, Number(inv.balanceDue) || 0);
+      if (bal <= 0) return;
+      const cur = normalizeBillingCurrency(inv.currency || inv.lineItems[0]?.currency);
       const key = (inv.companyName || inv.customerName).trim().toLowerCase();
-      recMap.set(key, (recMap.get(key) || 0) + (Number(inv.balanceDue) || 0));
+      const existing = recMap.get(key) || {};
+      existing[cur] = (existing[cur] || 0) + bal;
+      recMap.set(key, existing);
     });
     return recMap;
   }, [invoices]);
 
-  // Payment Summary KPI metrics
+  // Payment Summary KPI metrics — separated strictly by currency (LKR, USD, etc.)
   const invoiceSummary = useMemo(() => {
-    let totalOutstanding = 0;
-    let dueToday = 0;
-    let dueWithin30Days = 0;
-    let overdueTotal = 0;
-    let collectedTotal = 0;
+    type CurrencyBucket = {
+      totalOutstanding: number;
+      dueToday: number;
+      dueWithin30Days: number;
+      overdueTotal: number;
+      collectedTotal: number;
+    };
+    const makeEmpty = (): CurrencyBucket => ({
+      totalOutstanding: 0,
+      dueToday: 0,
+      dueWithin30Days: 0,
+      overdueTotal: 0,
+      collectedTotal: 0,
+    });
+
+    const byCurrency: Record<string, CurrencyBucket> = {
+      LKR: makeEmpty(),
+      USD: makeEmpty(),
+    };
 
     const now = new Date();
     const todayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -516,19 +596,31 @@ export function QuotationsManagement({
 
     invoices.forEach((inv) => {
       if (inv.status === 'VOID') return;
+      const cur = normalizeBillingCurrency(inv.currency || inv.lineItems[0]?.currency);
+      if (!byCurrency[cur]) byCurrency[cur] = makeEmpty();
+      const bucket = byCurrency[cur];
+
       const bal = Math.max(0, Number(inv.balanceDue) || 0);
-      collectedTotal += Number(inv.amountPaid) || 0;
-      totalOutstanding += bal;
+      bucket.collectedTotal += Number(inv.amountPaid) || 0;
+      bucket.totalOutstanding += bal;
 
       if (bal > 0 && inv.dueDate) {
         const dueMs = new Date(`${inv.dueDate}T00:00:00`).getTime();
-        if (dueMs === todayMs) dueToday += bal;
-        else if (dueMs < todayMs) overdueTotal += bal;
-        else if (dueMs > todayMs && dueMs <= in30DaysMs) dueWithin30Days += bal;
+        if (dueMs === todayMs) bucket.dueToday += bal;
+        else if (dueMs < todayMs) bucket.overdueTotal += bal;
+        else if (dueMs > todayMs && dueMs <= in30DaysMs) bucket.dueWithin30Days += bal;
       }
     });
 
-    return { totalOutstanding, dueToday, dueWithin30Days, overdueTotal, collectedTotal };
+    const currencies: BillingCurrency[] = ['LKR', 'USD'];
+    (['EUR', 'GBP'] as BillingCurrency[]).forEach((extra) => {
+      const b = byCurrency[extra];
+      if (b && (b.totalOutstanding > 0 || b.collectedTotal > 0)) {
+        currencies.push(extra);
+      }
+    });
+
+    return { byCurrency, currencies };
   }, [invoices]);
 
   // Editor computed totals (with Tax Breakdown!)
@@ -616,6 +708,9 @@ export function QuotationsManagement({
     setSalesperson(prefillQuote?.salesperson || '');
     setSubject(prefillQuote?.subject || '');
     setDocStatus('DRAFT');
+    setDocCurrency(
+      normalizeBillingCurrency(prefillQuote?.currency || prefillQuote?.lineItems[0]?.currency)
+    );
     setLineItems(
       prefillQuote && prefillQuote.lineItems.length > 0
         ? prefillQuote.lineItems.map((l) => ({ ...l }))
@@ -654,6 +749,7 @@ export function QuotationsManagement({
     setSalesperson('');
     setSubject(prefillWebInquiry ? `${prefillWebInquiry.serviceType} Order Quote` : '');
     setDocStatus('DRAFT');
+    setDocCurrency('LKR');
     setLineItems(
       prefillWebInquiry
         ? [
@@ -718,6 +814,7 @@ export function QuotationsManagement({
     setSalesperson(inv.salesperson);
     setSubject(inv.subject);
     setDocStatus(inv.status);
+    setDocCurrency(normalizeBillingCurrency(inv.currency || inv.lineItems[0]?.currency));
     setLineItems(inv.lineItems.map((l) => ({ ...l })));
     setDiscountValue(inv.discountValue);
     setDiscountType(inv.discountType);
@@ -752,6 +849,7 @@ export function QuotationsManagement({
     setSalesperson(qt.salesperson);
     setSubject(qt.subject);
     setDocStatus(qt.status);
+    setDocCurrency(normalizeBillingCurrency(qt.currency || qt.lineItems[0]?.currency));
     setLineItems(qt.lineItems.map((l) => ({ ...l })));
     setDiscountValue(qt.discountValue);
     setDiscountType(qt.discountType);
@@ -779,23 +877,41 @@ export function QuotationsManagement({
   };
 
   const handleSelectCatalogOrStyleOnRow = (idx: number, skuOrId: string) => {
-    const style = styleTelemetryMap.get(skuOrId);
-    if (style) {
-      const qty = style.orderQty > 0 ? style.orderQty : 100;
+    const rawMatchedStyle = (productionBundle?.styles || []).find(
+      (s) => s.id === skuOrId || (s.code && s.code === skuOrId) || s.name === skuOrId
+    );
+    const telemetry =
+      styleTelemetryMap.get(skuOrId) ||
+      (rawMatchedStyle?.code ? styleTelemetryMap.get(rawMatchedStyle.code) : undefined);
+
+    if (rawMatchedStyle || telemetry) {
+      const styleCode = rawMatchedStyle?.code || telemetry?.code || '';
+      const styleName = rawMatchedStyle?.name || telemetry?.name || '';
+      const styleCompany = rawMatchedStyle?.company || telemetry?.company || '';
+      const orderQty = Number(rawMatchedStyle?.qty) || telemetry?.orderQty || 100;
+      const producedQty = telemetry?.producedQty || 0;
+      const styleRate =
+        Number(rawMatchedStyle?.price) || Number(telemetry?.rawPrice) || 0;
+      const styleCurrency = normalizeBillingCurrency(
+        rawMatchedStyle?.currency || telemetry?.currency
+      );
+
+      setDocCurrency(styleCurrency);
       updateLineItem(idx, {
-        styleCode: style.code,
-        itemName: `${style.code} — ${style.name}`,
-        description: `Company: ${style.company} | Prod Output: ${style.producedQty} pcs`,
-        qty,
+        styleCode,
+        itemName: styleCode ? `${styleCode} — ${styleName}` : styleName,
+        description: `Company: ${styleCompany} | Prod Output: ${producedQty} pcs`,
+        qty: orderQty > 0 ? orderQty : 100,
         unit: 'pcs',
-        rate: style.unitPriceLkr,
+        rate: styleRate,
+        currency: styleCurrency,
       });
-      if (!customerName && style.company) {
-        setCustomerName(style.company);
-        setCompanyName(style.company);
+      if (!customerName && styleCompany) {
+        setCustomerName(styleCompany);
+        setCompanyName(styleCompany);
       }
       if (!refOrOrderNumber) {
-        setRefOrOrderNumber(style.code);
+        setRefOrOrderNumber(styleCode || styleName);
       }
       return;
     }
@@ -803,6 +919,8 @@ export function QuotationsManagement({
     const item = allCatalogItems.find((it) => it.id === skuOrId || it.name === skuOrId);
     if (item) {
       const defaultQty = item.defaultOrderQty || 1;
+      const itemCurrency = normalizeBillingCurrency(item.currency);
+      setDocCurrency(itemCurrency);
       updateLineItem(idx, {
         styleCode: item.sku || '',
         itemName: item.name,
@@ -810,6 +928,7 @@ export function QuotationsManagement({
         qty: defaultQty,
         unit: item.unit || 'pcs',
         rate: item.rate,
+        currency: itemCurrency,
       });
     }
   };
@@ -842,6 +961,7 @@ export function QuotationsManagement({
 
     const normalizedLines = lineItems.map((l, i) => ({
       ...l,
+      currency: docCurrency,
       itemName:
         l.itemName.trim() ||
         l.styleCode.trim() ||
@@ -858,10 +978,41 @@ export function QuotationsManagement({
 
     try {
       if (editorKind === 'INVOICE') {
+        const existingInv = editingId ? invoices.find((i) => i.id === editingId) : undefined;
+        let nextPaymentHistory: BillingPaymentRecord[] = existingInv?.paymentHistory
+          ? [...existingInv.paymentHistory]
+          : [];
+        const enteredPaid = Math.max(0, Math.round((Number(amountPaid) || 0) * 100) / 100);
+        if (!editingId && enteredPaid > 0) {
+          nextPaymentHistory = [
+            {
+              id: `pmt-${Date.now()}`,
+              date: docDate || todayIso,
+              recordedAt: new Date().toISOString(),
+              amount: enteredPaid,
+              method: paymentMethod || 'Cash',
+              reference: paymentReference.trim(),
+              note: 'Initial / Advance Payment',
+            },
+          ];
+        } else if (editingId && nextPaymentHistory.length === 0 && enteredPaid > 0) {
+          nextPaymentHistory = [
+            {
+              id: `pmt-${Date.now()}`,
+              date: docDate || todayIso,
+              recordedAt: new Date().toISOString(),
+              amount: enteredPaid,
+              method: paymentMethod || 'Cash',
+              reference: paymentReference.trim(),
+              note: 'Recorded Payment',
+            },
+          ];
+        }
+
         const computedStatus: InvoiceStatusType =
           editorTotals.balanceDue <= 0 && editorTotals.totalAmount > 0
             ? 'PAID'
-            : amountPaid > 0
+            : enteredPaid > 0
             ? 'PARTIAL'
             : ((targetStatus || docStatus || 'DRAFT') as InvoiceStatusType);
 
@@ -886,6 +1037,7 @@ export function QuotationsManagement({
           salesperson: salesperson.trim(),
           subject: subject.trim(),
           status: computedStatus,
+          currency: docCurrency,
           lineItems: normalizedLines,
           subTotal: editorTotals.subTotal,
           taxTotal: editorTotals.taxTotal,
@@ -895,10 +1047,11 @@ export function QuotationsManagement({
           adjustmentLabel,
           adjustmentAmount: Number(adjustmentAmount) || 0,
           totalAmount: editorTotals.totalAmount,
-          amountPaid: Number(amountPaid) || 0,
+          amountPaid: enteredPaid,
           balanceDue: editorTotals.balanceDue,
           paymentMethod,
           paymentReference: paymentReference.trim(),
+          paymentHistory: nextPaymentHistory,
           customerNotes,
           termsAndConditions,
         };
@@ -935,6 +1088,7 @@ export function QuotationsManagement({
         }
 
         setEditorKind(null);
+        setActiveTab('invoices');
         setPreviewDoc({ kind: 'INVOICE', data: finalInvoice });
         notify(`Invoice ${finalInvoice.invoiceNumber} saved successfully!`);
       } else if (editorKind === 'QUOTE') {
@@ -957,6 +1111,7 @@ export function QuotationsManagement({
           salesperson: salesperson.trim(),
           subject: subject.trim(),
           status: computedStatus,
+          currency: docCurrency,
           lineItems: normalizedLines,
           subTotal: editorTotals.subTotal,
           taxTotal: editorTotals.taxTotal,
@@ -993,6 +1148,7 @@ export function QuotationsManagement({
         });
 
         setEditorKind(null);
+        setActiveTab('quotes');
         setPreviewDoc({ kind: 'QUOTE', data: finalQuote });
         notify(`Quotation ${finalQuote.quoteNumber} saved successfully!`);
       }
@@ -1003,21 +1159,61 @@ export function QuotationsManagement({
 
   const handleRecordInvoicePayment = async (
     inv: BillingInvoice,
-    newAmountPaid: number,
-    method = 'Cash',
-    ref = ''
+    payment: NewInvoicePaymentInput
   ) => {
+    const existingHistory: BillingPaymentRecord[] =
+      inv.paymentHistory && inv.paymentHistory.length > 0
+        ? [...inv.paymentHistory]
+        : inv.amountPaid > 0
+        ? [
+            {
+              id: `pmt-legacy-${inv.id}`,
+              date: inv.invoiceDate || todayIso,
+              recordedAt: inv.createdAt || new Date().toISOString(),
+              amount: inv.amountPaid,
+              method: inv.paymentMethod || 'Recorded Payment',
+              reference: inv.paymentReference || '',
+              note: 'Previously recorded payment',
+            },
+          ]
+        : [];
+
+    const addAmt = Math.min(
+      Math.max(0, inv.balanceDue),
+      Math.max(0, Math.round((Number(payment.amount) || 0) * 100) / 100)
+    );
+    if (addAmt <= 0) return;
+
+    const newRecord: BillingPaymentRecord = {
+      id: `pmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      date: payment.date || todayIso,
+      recordedAt: new Date().toISOString(),
+      amount: addAmt,
+      method: payment.method || 'Cash',
+      reference: payment.reference.trim(),
+      note: payment.note.trim() || undefined,
+      exchangeRateLkr: payment.exchangeRateLkr,
+    };
+
+    const nextHistory = [...existingHistory, newRecord];
+    const activePaidTotal = nextHistory
+      .filter((p) => !p.voided)
+      .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const newAmountPaid = Math.min(inv.totalAmount, Math.round(activePaidTotal * 100) / 100);
     const balanceDue = Math.max(0, Math.round((inv.totalAmount - newAmountPaid) * 100) / 100);
     const nextStatus: InvoiceStatusType =
       balanceDue <= 0 ? 'PAID' : newAmountPaid > 0 ? 'PARTIAL' : inv.status;
+
     const updated: BillingInvoice = {
       ...inv,
       amountPaid: newAmountPaid,
       balanceDue,
-      paymentMethod: method || inv.paymentMethod || 'Cash',
-      paymentReference: ref || inv.paymentReference || '',
+      paymentMethod: newRecord.method,
+      paymentReference: newRecord.reference || inv.paymentReference || '',
+      paymentHistory: nextHistory,
       status: nextStatus,
     };
+
     try {
       await saveBillingInvoiceAction(updated);
     } catch {
@@ -1025,7 +1221,189 @@ export function QuotationsManagement({
     }
     setInvoices((prev) => prev.map((i) => (i.id === inv.id ? updated : i)));
     setPreviewDoc({ kind: 'INVOICE', data: updated });
-    notify(`Payment recorded for ${inv.invoiceNumber}`);
+    const invCur = normalizeBillingCurrency(inv.currency || inv.lineItems[0]?.currency);
+    notify(
+      `Payment #${nextHistory.filter((p) => !p.voided).length} (${formatMoney(addAmt, invCur)} via ${newRecord.method}) recorded for ${inv.invoiceNumber}`
+    );
+  };
+
+  const handleVoidInvoicePayment = async (
+    inv: BillingInvoice,
+    paymentId: string,
+    reason: string
+  ) => {
+    const nextHistory = (inv.paymentHistory || []).map((p) =>
+      p.id === paymentId
+        ? {
+            ...p,
+            voided: true,
+            voidReason: reason,
+            voidedAt: new Date().toISOString(),
+          }
+        : p
+    );
+    const activePaid = nextHistory
+      .filter((p) => !p.voided)
+      .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const newAmountPaid = Math.min(inv.totalAmount, Math.round(activePaid * 100) / 100);
+    const balanceDue = Math.max(0, Math.round((inv.totalAmount - newAmountPaid) * 100) / 100);
+    const nextStatus: InvoiceStatusType =
+      balanceDue <= 0 && inv.totalAmount > 0
+        ? 'PAID'
+        : newAmountPaid > 0
+        ? 'PARTIAL'
+        : 'SENT';
+
+    const updated: BillingInvoice = {
+      ...inv,
+      amountPaid: newAmountPaid,
+      balanceDue,
+      paymentHistory: nextHistory,
+      status: nextStatus,
+    };
+
+    try {
+      await saveBillingInvoiceAction(updated);
+    } catch {
+      // local fallback
+    }
+    setInvoices((prev) => prev.map((i) => (i.id === inv.id ? updated : i)));
+    setPreviewDoc({ kind: 'INVOICE', data: updated });
+    notify(`Reversed payment on ${inv.invoiceNumber}`);
+  };
+
+  const handleDownloadCustomerStatementPdf = (cust: BillingCustomer) => {
+    const custKey = (cust.companyName || cust.customerName).trim().toLowerCase();
+    const custInvs = invoices
+      .filter(
+        (inv) =>
+          inv.status !== 'VOID' &&
+          ((inv.companyName || inv.customerName).trim().toLowerCase() === custKey ||
+            inv.customerName.trim().toLowerCase() === cust.customerName.trim().toLowerCase())
+      )
+      .sort((a, b) => (a.invoiceDate || '').localeCompare(b.invoiceDate || ''));
+
+    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const pageW = pdf.internal.pageSize.getWidth();
+    const marginX = 14;
+
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(14);
+    pdf.setTextColor(0, 26, 61);
+    pdf.text('DINUSHA EMBROIDERY', marginX, 18);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(8.5);
+    pdf.setTextColor(71, 85, 105);
+    pdf.text('177/5 New Kandy Rd, Weliweriya, Sri Lanka • Tel: (+94) 77 774 8849', marginX, 23);
+
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(15);
+    pdf.setTextColor(0, 45, 98);
+    pdf.text('CUSTOMER STATEMENT', pageW - marginX, 18, { align: 'right' });
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(8.5);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text(`Generated: ${new Date().toISOString().slice(0, 10)}`, pageW - marginX, 23, {
+      align: 'right',
+    });
+
+    pdf.setDrawColor(15, 23, 42);
+    pdf.setLineWidth(0.5);
+    pdf.line(marginX, 27, pageW - marginX, 27);
+
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(10);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text(`Account: ${cust.companyName || cust.customerName}`, marginX, 34);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(8.5);
+    pdf.setTextColor(71, 85, 105);
+    if (cust.billingAddress) {
+      pdf.text(cust.billingAddress.replace(/\n+/g, ', '), marginX, 39);
+    }
+
+    const totalsByCur: Record<string, { billed: number; paid: number; due: number }> = {
+      LKR: { billed: 0, paid: 0, due: 0 },
+      USD: { billed: 0, paid: 0, due: 0 },
+    };
+
+    const rows = custInvs.map((inv, idx) => {
+      const cur = normalizeBillingCurrency(inv.currency || inv.lineItems[0]?.currency);
+      if (!totalsByCur[cur]) totalsByCur[cur] = { billed: 0, paid: 0, due: 0 };
+      totalsByCur[cur].billed += Number(inv.totalAmount) || 0;
+      totalsByCur[cur].paid += Number(inv.amountPaid) || 0;
+      totalsByCur[cur].due += Number(inv.balanceDue) || 0;
+      const pmtCount = (inv.paymentHistory || []).filter((p) => !p.voided).length;
+      return [
+        String(idx + 1),
+        inv.invoiceDate || '—',
+        inv.invoiceNumber,
+        inv.orderNumber || inv.lineItems[0]?.styleCode || '—',
+        cur,
+        formatMoney(inv.totalAmount, cur),
+        `${formatMoney(inv.amountPaid, cur)}${pmtCount > 0 ? ` (${pmtCount})` : ''}`,
+        formatMoney(inv.balanceDue, cur),
+      ];
+    });
+
+    autoTable(pdf, {
+      startY: 45,
+      margin: { left: marginX, right: marginX },
+      head: [['#', 'Date', 'Invoice #', 'Style / Order', 'Cur', 'Billed', 'Paid', 'Balance Due']],
+      body:
+        rows.length > 0
+          ? rows
+          : [['—', '—', 'No invoices recorded yet', '—', '—', '0.00', '0.00', '0.00']],
+      theme: 'grid',
+      styles: { fontSize: 8, cellPadding: 2.2 },
+      headStyles: { fillColor: [0, 26, 61], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: {
+        0: { cellWidth: 8, halign: 'center' },
+        4: { cellWidth: 12, halign: 'center', fontStyle: 'bold' },
+        5: { halign: 'right' },
+        6: { halign: 'right' },
+        7: { halign: 'right', fontStyle: 'bold' },
+      },
+    });
+
+    let summaryY =
+      ((pdf as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY || 65) +
+      10;
+    if (summaryY > 250) {
+      pdf.addPage();
+      summaryY = 20;
+    }
+
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(9.5);
+    pdf.setTextColor(0, 26, 61);
+    pdf.text('CURRENCY SUMMARY (LKR & USD SEPARATED)', marginX, summaryY);
+
+    autoTable(pdf, {
+      startY: summaryY + 3,
+      margin: { left: marginX, right: marginX },
+      head: [['Currency', 'Total Billed', 'Total Paid', 'Total Balance Due']],
+      body: Object.entries(totalsByCur)
+        .filter(([cur, t]) => cur === 'LKR' || cur === 'USD' || t.billed > 0)
+        .map(([cur, t]) => [
+          cur,
+          formatMoney(t.billed, cur),
+          formatMoney(t.paid, cur),
+          formatMoney(t.due, cur),
+        ]),
+      theme: 'grid',
+      styles: { fontSize: 8.5, cellPadding: 2.5, fontStyle: 'bold' },
+      headStyles: { fillColor: [30, 58, 138], textColor: [255, 255, 255] },
+      columnStyles: {
+        1: { halign: 'right' },
+        2: { halign: 'right', textColor: [4, 120, 87] },
+        3: { halign: 'right', textColor: [190, 18, 60] },
+      },
+    });
+
+    const safeCust = (cust.companyName || cust.customerName).replace(/[^a-zA-Z0-9_-]/g, '_');
+    pdf.save(`Statement_${safeCust}.pdf`);
+    notify(`Downloaded statement PDF for ${cust.companyName || cust.customerName}`);
   };
 
   const handleDeleteInvoice = async (inv: BillingInvoice) => {
@@ -1055,7 +1433,8 @@ export function QuotationsManagement({
     setSubmittingApprovalReq(true);
 
     const targetLabel = `${inv.invoiceNumber} — ${inv.customerName}`;
-    const amountLabel = formatLKR(inv.totalAmount);
+    const invCur = normalizeBillingCurrency(inv.currency || inv.lineItems[0]?.currency);
+    const amountLabel = formatMoney(inv.totalAmount, invCur);
 
     const res = await submitApprovalRequestAction({
       requestKind: actionType,
@@ -1350,42 +1729,103 @@ export function QuotationsManagement({
       ========================================================= */}
       {activeTab === 'invoices' && (
         <div className="space-y-5">
-          {/* ZOHO PAYMENT SUMMARY BANNER */}
+          {/* ZOHO PAYMENT SUMMARY BANNER — SEPARATED BY CURRENCY (LKR / USD) */}
           <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5">
-            <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-3">
-              Payment Summary
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                Payment Summary (LKR &amp; USD Separated)
+              </p>
+              <div className="flex items-center gap-1.5">
+                {invoiceSummary.currencies.map((cur) => (
+                  <span
+                    key={cur}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                      cur === 'USD'
+                        ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                        : cur === 'LKR'
+                        ? 'bg-slate-100 text-slate-700 border border-slate-200'
+                        : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                    }`}
+                  >
+                    {cur}
+                  </span>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-100">
-              <div className="pr-4">
-                <p className="text-xs font-semibold text-slate-500">Total Outstanding Receivables</p>
-                <p className="text-xl font-black text-slate-900 mt-1 tabular-nums">
-                  {formatLKR(invoiceSummary.totalOutstanding)}
-                </p>
-              </div>
-              <div className="pt-3 sm:pt-0 sm:px-4">
-                <p className="text-xs font-semibold text-slate-500">Due Today</p>
-                <p className="text-lg font-extrabold text-amber-600 mt-1 tabular-nums">
-                  {formatLKR(invoiceSummary.dueToday)}
-                </p>
-              </div>
-              <div className="pt-3 sm:pt-0 sm:px-4">
-                <p className="text-xs font-semibold text-slate-500">Due Within 30 Days</p>
-                <p className="text-lg font-extrabold text-slate-800 mt-1 tabular-nums">
-                  {formatLKR(invoiceSummary.dueWithin30Days)}
-                </p>
-              </div>
-              <div className="pt-3 sm:pt-0 sm:px-4">
-                <p className="text-xs font-semibold text-slate-500">Overdue Invoices</p>
-                <p className="text-lg font-extrabold text-rose-600 mt-1 tabular-nums">
-                  {formatLKR(invoiceSummary.overdueTotal)}
-                </p>
-              </div>
-              <div className="pt-3 sm:pt-0 sm:pl-4">
-                <p className="text-xs font-semibold text-slate-500">Total Collected (Paid)</p>
-                <p className="text-lg font-extrabold text-emerald-700 mt-1 tabular-nums">
-                  {formatLKR(invoiceSummary.collectedTotal)}
-                </p>
-              </div>
+              {[
+                {
+                  key: 'totalOutstanding' as const,
+                  label: 'Total Outstanding Receivables',
+                  activeColor: 'text-slate-900',
+                  padClass: 'pr-4',
+                },
+                {
+                  key: 'dueToday' as const,
+                  label: 'Due Today',
+                  activeColor: 'text-amber-600',
+                  padClass: 'pt-3 sm:pt-0 sm:px-4',
+                },
+                {
+                  key: 'dueWithin30Days' as const,
+                  label: 'Due Within 30 Days',
+                  activeColor: 'text-slate-800',
+                  padClass: 'pt-3 sm:pt-0 sm:px-4',
+                },
+                {
+                  key: 'overdueTotal' as const,
+                  label: 'Overdue Invoices',
+                  activeColor: 'text-rose-600',
+                  padClass: 'pt-3 sm:pt-0 sm:px-4',
+                },
+                {
+                  key: 'collectedTotal' as const,
+                  label: 'Total Collected (Income)',
+                  activeColor: 'text-emerald-700',
+                  padClass: 'pt-3 sm:pt-0 sm:pl-4',
+                },
+              ].map((metric) => (
+                <div key={metric.key} className={metric.padClass}>
+                  <p className="text-xs font-semibold text-slate-500">{metric.label}</p>
+                  <div className="mt-1.5 space-y-1">
+                    {invoiceSummary.currencies.map((cur) => {
+                      const val = invoiceSummary.byCurrency[cur]?.[metric.key] || 0;
+                      const isNonZero = val > 0;
+                      return (
+                        <div
+                          key={cur}
+                          className="flex items-baseline justify-between gap-2 tabular-nums"
+                        >
+                          <span
+                            className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded uppercase shrink-0 ${
+                              cur === 'USD'
+                                ? 'bg-blue-50 text-blue-700'
+                                : cur === 'LKR'
+                                ? 'bg-slate-100 text-slate-600'
+                                : 'bg-indigo-50 text-indigo-700'
+                            }`}
+                          >
+                            {cur}
+                          </span>
+                          <span
+                            className={`${
+                              metric.key === 'totalOutstanding' || metric.key === 'collectedTotal'
+                                ? 'text-base font-black'
+                                : 'text-sm font-extrabold'
+                            } ${isNonZero ? metric.activeColor : 'text-slate-300 font-bold'}`}
+                          >
+                            {val.toLocaleString(undefined, {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
 
@@ -1427,7 +1867,116 @@ export function QuotationsManagement({
             </button>
           </div>
 
-          {/* INVOICES TABLE */}
+          {/* INVOICES LIST (FULL TABLE OR ZOHO-STYLE SIDE-BY-SIDE SPLIT VIEW) */}
+          {previewDoc?.kind === 'INVOICE' ? (
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+              {/* Left Sidebar: Compact Scrollable Invoice List */}
+              <div className="xl:col-span-4 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
+                    All Invoices ({filteredInvoices.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDoc(null)}
+                    className="text-[11px] font-bold text-[#1c39bb] hover:underline cursor-pointer"
+                  >
+                    Full Table View
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-100 max-h-[calc(100vh-14.5rem)] overflow-y-auto scrollbar-thin">
+                  {filteredInvoices.length > 0 ? (
+                    filteredInvoices.map((inv) => {
+                      const isSelected = previewDoc.data.id === inv.id;
+                      const invCur = inv.currency || inv.lineItems[0]?.currency || 'LKR';
+                      const overdueDays = computeOverdueDays(inv.dueDate, inv.balanceDue);
+                      return (
+                        <button
+                          key={inv.id}
+                          type="button"
+                          onClick={() => setPreviewDoc({ kind: 'INVOICE', data: inv })}
+                          className={`w-full text-left p-3.5 transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-blue-50/90 border-l-4 border-l-[#1c39bb]'
+                              : 'hover:bg-slate-50 border-l-4 border-l-transparent'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-extrabold text-xs text-slate-900 truncate">
+                                {inv.customerName}
+                              </div>
+                              <div className="flex items-center gap-1.5 mt-0.5 text-[11px]">
+                                <span className="font-bold text-[#1c39bb]">{inv.invoiceNumber}</span>
+                                <span className="text-slate-300">•</span>
+                                <span className="text-slate-500">{inv.invoiceDate}</span>
+                              </div>
+                              {(inv.orderNumber || inv.lineItems[0]?.styleCode) && (
+                                <div className="text-[10px] font-semibold text-slate-500 mt-0.5 truncate">
+                                  Style: {inv.orderNumber || inv.lineItems[0]?.styleCode}
+                                </div>
+                              )}
+                            </div>
+                            <div className="text-right shrink-0">
+                              <div className="font-black text-xs text-slate-900 tabular-nums">
+                                {formatMoney(inv.totalAmount, invCur)}
+                              </div>
+                              <div className="mt-1 flex items-center justify-end gap-1">
+                                {isInvoicePaid(inv) ? (
+                                  <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-extrabold text-[9px] uppercase">
+                                    PAID
+                                    {(inv.paymentHistory?.length || 0) > 1
+                                      ? ` (${inv.paymentHistory!.length} pmts)`
+                                      : ''}
+                                  </span>
+                                ) : overdueDays > 0 ? (
+                                  <span className="px-2 py-0.5 rounded-full bg-orange-100 text-orange-800 font-extrabold text-[9px] uppercase">
+                                    OVERDUE {overdueDays}D
+                                  </span>
+                                ) : inv.amountPaid > 0 ? (
+                                  <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 font-extrabold text-[9px] uppercase">
+                                    PARTIAL
+                                    {(inv.paymentHistory?.length || 0) > 0
+                                      ? ` • ${inv.paymentHistory!.length} ${
+                                          inv.paymentHistory!.length === 1 ? 'pmt' : 'pmts'
+                                        }`
+                                      : ''}
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-extrabold text-[9px] uppercase">
+                                    {inv.status}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="p-6 text-center text-xs text-slate-400">
+                      No matching invoices.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right Side: Inline Live Invoice Preview & Direct PDF Download */}
+              <div className="xl:col-span-8">
+                <DocumentPreviewModal
+                  inline
+                  doc={previewDoc}
+                  isPaidLocked={isInvoicePaid(previewDoc.data)}
+                  isEditApproved={hasApprovedInvoiceEdit(previewDoc.data)}
+                  isSuperAdmin={userRole === 'SUPER_ADMIN'}
+                  onClose={() => setPreviewDoc(null)}
+                  onEdit={() => openEditInvoice(previewDoc.data)}
+                  onRecordPayment={handleRecordInvoicePayment}
+                  onVoidPayment={handleVoidInvoicePayment}
+                />
+              </div>
+            </div>
+          ) : (
           <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
             <div tabIndex={0} role="region" aria-label="All Invoices Table" className="overflow-x-auto">
               <table className="w-full text-left text-xs whitespace-nowrap">
@@ -1498,6 +2047,11 @@ export function QuotationsManagement({
                             ) : inv.amountPaid > 0 ? (
                               <span className="px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-800 font-extrabold text-[10px]">
                                 PARTIALLY PAID
+                                {(inv.paymentHistory?.length || 0) > 0
+                                  ? ` (${inv.paymentHistory!.length} ${
+                                      inv.paymentHistory!.length === 1 ? 'pmt' : 'pmts'
+                                    })`
+                                  : ''}
                               </span>
                             ) : (
                               <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-extrabold text-[10px]">
@@ -1507,10 +2061,16 @@ export function QuotationsManagement({
                           </td>
                           <td className="p-3.5 text-slate-600">{inv.dueDate}</td>
                           <td className="p-3.5 text-right font-bold text-slate-900 tabular-nums">
-                            {formatLKR(inv.totalAmount)}
+                            {formatMoney(
+                              inv.totalAmount,
+                              inv.currency || inv.lineItems[0]?.currency || 'LKR'
+                            )}
                           </td>
                           <td className="p-3.5 text-right font-black text-slate-900 tabular-nums">
-                            {formatLKR(inv.balanceDue)}
+                            {formatMoney(
+                              inv.balanceDue,
+                              inv.currency || inv.lineItems[0]?.currency || 'LKR'
+                            )}
                           </td>
                           <td
                             className="p-3.5 text-center"
@@ -1582,6 +2142,7 @@ export function QuotationsManagement({
               </table>
             </div>
           </div>
+          )}
         </div>
       )}
 
@@ -1610,6 +2171,89 @@ export function QuotationsManagement({
             </button>
           </div>
 
+          {previewDoc?.kind === 'QUOTE' ? (
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+              {/* Left Sidebar: Compact Scrollable Quotes List */}
+              <div className="xl:col-span-4 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
+                    All Quotes ({filteredQuotes.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDoc(null)}
+                    className="text-[11px] font-bold text-[#1c39bb] hover:underline cursor-pointer"
+                  >
+                    Full Table View
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-100 max-h-[calc(100vh-14.5rem)] overflow-y-auto scrollbar-thin">
+                  {filteredQuotes.length > 0 ? (
+                    filteredQuotes.map((qt) => {
+                      const isSelected = previewDoc.data.id === qt.id;
+                      const qtCur = qt.currency || qt.lineItems[0]?.currency || 'LKR';
+                      return (
+                        <button
+                          key={qt.id}
+                          type="button"
+                          onClick={() => setPreviewDoc({ kind: 'QUOTE', data: qt })}
+                          className={`w-full text-left p-3.5 transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-blue-50/90 border-l-4 border-l-[#1c39bb]'
+                              : 'hover:bg-slate-50 border-l-4 border-l-transparent'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-extrabold text-xs text-slate-900 truncate">
+                                {qt.customerName}
+                              </div>
+                              <div className="flex items-center gap-1.5 mt-0.5 text-[11px]">
+                                <span className="font-bold text-[#1c39bb]">{qt.quoteNumber}</span>
+                                <span className="text-slate-300">•</span>
+                                <span className="text-slate-500">{qt.quoteDate}</span>
+                              </div>
+                              {(qt.referenceNumber || qt.lineItems[0]?.styleCode) && (
+                                <div className="text-[10px] font-semibold text-slate-500 mt-0.5 truncate">
+                                  Ref: {qt.referenceNumber || qt.lineItems[0]?.styleCode}
+                                </div>
+                              )}
+                            </div>
+                            <div className="text-right shrink-0">
+                              <div className="font-black text-xs text-slate-900 tabular-nums">
+                                {formatMoney(qt.totalAmount, qtCur)}
+                              </div>
+                              <span className="mt-1 inline-block px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-extrabold text-[9px] uppercase">
+                                {qt.status}
+                              </span>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="p-6 text-center text-xs text-slate-400">
+                      No matching quotes.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right Side: Inline Live Quote Preview & Direct PDF Download */}
+              <div className="xl:col-span-8">
+                <DocumentPreviewModal
+                  inline
+                  doc={previewDoc}
+                  onClose={() => setPreviewDoc(null)}
+                  onEdit={() => openEditQuote(previewDoc.data)}
+                  onConvertToInvoice={(qt) => {
+                    setPreviewDoc(null);
+                    openNewInvoice(qt);
+                  }}
+                />
+              </div>
+            </div>
+          ) : (
           <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
             <div tabIndex={0} role="region" aria-label="All Quotes Table" className="overflow-x-auto">
               <table className="w-full text-left text-xs whitespace-nowrap">
@@ -1654,7 +2298,10 @@ export function QuotationsManagement({
                           </span>
                         </td>
                         <td className="p-3.5 text-right font-black text-slate-900 tabular-nums">
-                          {formatLKR(qt.totalAmount)}
+                          {formatMoney(
+                            qt.totalAmount,
+                            qt.currency || qt.lineItems[0]?.currency || 'LKR'
+                          )}
                         </td>
                         <td
                           className="p-3.5 text-center"
@@ -1698,6 +2345,7 @@ export function QuotationsManagement({
               </table>
             </div>
           </div>
+          )}
         </div>
       )}
 
@@ -1797,14 +2445,16 @@ export function QuotationsManagement({
                     <th className="p-3">Company Name</th>
                     <th className="p-3">Email</th>
                     <th className="p-3">Work Phone</th>
-                    <th className="p-3 text-right">Receivables (LKR)</th>
+                    <th className="p-3 text-right">Receivables</th>
+                    <th className="p-3 text-center">Statement</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {allCustomers.length > 0 ? (
                     allCustomers.map((c) => {
                       const key = (c.companyName || c.customerName).trim().toLowerCase();
-                      const rec = customerReceivables.get(key) || 0;
+                      const recByCur = customerReceivables.get(key) || {};
+                      const entries = Object.entries(recByCur).filter(([, amt]) => amt > 0);
                       return (
                         <tr key={c.id} className="hover:bg-slate-50">
                           <td className="p-3 font-bold text-[#1c39bb]">{c.customerName}</td>
@@ -1812,14 +2462,31 @@ export function QuotationsManagement({
                           <td className="p-3 text-slate-500">{c.email || '—'}</td>
                           <td className="p-3 text-slate-500">{c.phone || '—'}</td>
                           <td className="p-3 text-right font-black text-slate-900 tabular-nums">
-                            {formatLKR(rec)}
+                            {entries.length > 0 ? (
+                              <div className="space-y-0.5">
+                                {entries.map(([cur, amt]) => (
+                                  <div key={cur}>{formatMoney(amt, cur)}</div>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400 font-semibold">—</span>
+                            )}
+                          </td>
+                          <td className="p-3 text-center">
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadCustomerStatementPdf(c)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-blue-100 text-slate-700 hover:text-blue-800 text-[11px] font-bold transition cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" /> Statement PDF
+                            </button>
                           </td>
                         </tr>
                       );
                     })
                   ) : (
                     <tr>
-                      <td colSpan={5} className="p-6 text-center text-slate-400">
+                      <td colSpan={6} className="p-6 text-center text-slate-400">
                         No customers yet. Add a customer on the left or in Production Management.
                       </td>
                     </tr>
@@ -1940,7 +2607,7 @@ export function QuotationsManagement({
                         </td>
                         <td className="p-3 text-slate-500 text-[11px]">{it.description || '—'}</td>
                         <td className="p-3 text-right font-black text-slate-900 tabular-nums">
-                          {formatLKR(it.rate)}
+                          {formatMoney(it.rate, it.currency || 'LKR')}
                         </td>
                         <td className="p-3 text-center text-slate-600">{it.unit}</td>
                       </tr>
@@ -2199,6 +2866,23 @@ export function QuotationsManagement({
                         setBillingAddress(found.billingAddress || '');
                         setCustomerPhone(found.phone || '');
                         setCustomerEmail(found.email || '');
+                      } else {
+                        setCustomerId('');
+                        setCompanyName(val);
+                      }
+                      // Reset selected Style Number when switching to a different company
+                      const nextTarget = (found?.companyName || val || '').trim().toLowerCase();
+                      const nextCompId = found?.id.startsWith('erp-comp-')
+                        ? found.id.slice('erp-comp-'.length)
+                        : '';
+                      const stillValid = (productionBundle?.styles || []).some(
+                        (st) =>
+                          (st.code === refOrOrderNumber || st.name === refOrOrderNumber) &&
+                          ((nextCompId && st.clientId === nextCompId) ||
+                            st.company.trim().toLowerCase() === nextTarget)
+                      );
+                      if (!stillValid) {
+                        setRefOrOrderNumber('');
                       }
                     }}
                     className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-900 outline-none focus:border-blue-600 cursor-pointer"
@@ -2232,15 +2916,66 @@ export function QuotationsManagement({
 
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                    {editorKind === 'INVOICE' ? 'Order / Style Number' : 'Reference #'}
+                    {editorKind === 'INVOICE' ? 'Order / Style Number' : 'Reference / Style #'}
                   </label>
-                  <input
-                    type="text"
-                    value={refOrOrderNumber}
-                    onChange={(e) => setRefOrOrderNumber(e.target.value)}
-                    placeholder="e.g. PO-2026 / Style Code"
-                    className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold outline-none focus:border-blue-600"
-                  />
+                  {selectedCustomerStyles.length > 0 ? (
+                    <select
+                      value={refOrOrderNumber}
+                      onChange={(e) => {
+                        const chosenCode = e.target.value;
+                        setRefOrOrderNumber(chosenCode);
+                        if (!chosenCode) return;
+                        const matchedStyle = selectedCustomerStyles.find(
+                          (st) => (st.code || st.name) === chosenCode
+                        );
+                        if (matchedStyle) {
+                          const styleCur = normalizeBillingCurrency(matchedStyle.currency);
+                          setDocCurrency(styleCur);
+                          const firstRow = lineItems[0];
+                          const shouldAutoFillFirstRow =
+                            lineItems.length === 1 &&
+                            firstRow &&
+                            (!firstRow.itemName.trim() ||
+                              Number(firstRow.rate) === 0 ||
+                              Boolean(firstRow.styleCode));
+                          if (shouldAutoFillFirstRow) {
+                            handleSelectCatalogOrStyleOnRow(0, matchedStyle.id);
+                          }
+                        }
+                      }}
+                      className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-900 outline-none focus:border-blue-600 cursor-pointer"
+                    >
+                      <option value="">
+                        — Select Style ({selectedCustomerStyles.length} Styles) —
+                      </option>
+                      {refOrOrderNumber &&
+                        !selectedCustomerStyles.some(
+                          (st) => (st.code || st.name) === refOrOrderNumber
+                        ) && <option value={refOrOrderNumber}>{refOrOrderNumber}</option>}
+                      {selectedCustomerStyles.map((st) => {
+                        const val = st.code || st.name;
+                        return (
+                          <option key={st.id} value={val}>
+                            {st.code ? `${st.code} — ${st.name}` : st.name} (Qty:{' '}
+                            {st.qty.toLocaleString()})
+                            {st.isCompleted ? ' [Done]' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={refOrOrderNumber}
+                      onChange={(e) => setRefOrOrderNumber(e.target.value)}
+                      placeholder={
+                        customerName
+                          ? 'No styles for this company — type PO / Style Code'
+                          : 'Select Customer first or type Style Code'
+                      }
+                      className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold outline-none focus:border-blue-600"
+                    />
+                  )}
                 </div>
 
                 <div>
@@ -2350,6 +3085,23 @@ export function QuotationsManagement({
                     <Layers className="w-4 h-4 text-[#1c39bb]" />
                     Item Table
                   </h4>
+                  <div className="flex items-center gap-2">
+                    <label className="text-[11px] font-bold text-slate-600 uppercase">
+                      Currency:
+                    </label>
+                    <select
+                      value={docCurrency}
+                      onChange={(e) =>
+                        setDocCurrency(normalizeBillingCurrency(e.target.value))
+                      }
+                      className="px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50 text-xs font-black text-indigo-900 outline-none cursor-pointer"
+                    >
+                      <option value="LKR">LKR</option>
+                      <option value="USD">USD</option>
+                      <option value="EUR">EUR</option>
+                      <option value="GBP">GBP</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div className="rounded-2xl border border-slate-300 overflow-x-auto">
@@ -2358,9 +3110,9 @@ export function QuotationsManagement({
                       <tr>
                         <th className="p-3 min-w-[280px]">Item Details</th>
                         <th className="p-3 text-center w-32">Quantity</th>
-                        <th className="p-3 text-right w-36">Rate (LKR)</th>
+                        <th className="p-3 text-right w-36">Rate ({docCurrency})</th>
                         <th className="p-3 text-center w-36">Tax</th>
-                        <th className="p-3 text-right w-36">Amount (LKR)</th>
+                        <th className="p-3 text-right w-36">Amount ({docCurrency})</th>
                         <th className="p-3 text-center w-12"></th>
                       </tr>
                     </thead>
@@ -2380,17 +3132,30 @@ export function QuotationsManagement({
                                 className="p-1.5 rounded-lg border border-slate-300 bg-slate-50 text-[11px] font-bold text-[#1c39bb] outline-none max-w-[165px] cursor-pointer"
                               >
                                 <option value="">+ Pick Style / Item</option>
-                                <optgroup label="Production Styles (Live)">
-                                  {Array.from(styleTelemetryMap.values()).map((st) => (
-                                    <option key={st.code} value={st.code}>
-                                      {st.code} — {st.name} (LKR {st.unitPriceLkr})
+                                {selectedCustomerStyles.length > 0 && (
+                                  <optgroup label={`${companyName || customerName} Styles`}>
+                                    {selectedCustomerStyles.map((st) => (
+                                      <option key={st.id} value={st.id}>
+                                        {st.code ? `${st.code} — ${st.name}` : st.name} (
+                                        {normalizeBillingCurrency(st.currency)}{' '}
+                                        {Number(st.price || 0).toLocaleString()})
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                <optgroup label="All Production Styles">
+                                  {(productionBundle?.styles || []).map((st) => (
+                                    <option key={st.id} value={st.id}>
+                                      {st.code ? `${st.code} — ${st.name}` : st.name} (
+                                      {normalizeBillingCurrency(st.currency)}{' '}
+                                      {Number(st.price || 0).toLocaleString()})
                                     </option>
                                   ))}
                                 </optgroup>
                                 <optgroup label="Catalog Items">
                                   {customItems.map((ci) => (
                                     <option key={ci.id} value={ci.id}>
-                                      {ci.name} (LKR {ci.rate})
+                                      {ci.name} ({ci.currency || 'LKR'} {ci.rate})
                                     </option>
                                   ))}
                                 </optgroup>
@@ -2414,6 +3179,56 @@ export function QuotationsManagement({
                               placeholder="Add description (e.g. 2 pass / Front Left Chest)..."
                               className="w-full p-1.5 rounded-lg border border-slate-200 bg-slate-50 text-[11px] text-slate-600 outline-none focus:bg-white"
                             />
+                            {row.styleCode && styleTelemetryMap.has(row.styleCode) && (() => {
+                              const tel = styleTelemetryMap.get(row.styleCode)!;
+                              const qcPassed = Math.max(0, tel.qcCheckedQty - tel.qcDefectQty);
+                              return (
+                                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
+                                  <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-bold">
+                                    Order: {tel.orderQty.toLocaleString()}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 font-bold">
+                                    Prod Done: {tel.producedQty.toLocaleString()}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 font-bold">
+                                    QC Passed: {qcPassed.toLocaleString()}
+                                  </span>
+                                  {tel.qcDefectQty > 0 && (
+                                    <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-bold">
+                                      Defects: {tel.qcDefectQty}
+                                    </span>
+                                  )}
+                                  {qcPassed > 0 && row.qty !== qcPassed && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateLineItem(idx, {
+                                          qty: qcPassed,
+                                          damagedQty: tel.qcDefectQty,
+                                          missingPanelsQty: Math.max(0, tel.orderQty - tel.qcCheckedQty),
+                                        })
+                                      }
+                                      className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold cursor-pointer"
+                                    >
+                                      Use QC Passed ({qcPassed})
+                                    </button>
+                                  )}
+                                  {tel.producedQty > 0 && qcPassed === 0 && row.qty !== tel.producedQty && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateLineItem(idx, {
+                                          qty: tel.producedQty,
+                                        })
+                                      }
+                                      className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold cursor-pointer"
+                                    >
+                                      Use Prod Done ({tel.producedQty})
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           <td className="p-3">
@@ -2526,7 +3341,7 @@ export function QuotationsManagement({
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-slate-600">Sub Total</span>
                     <span className="font-black text-slate-900 tabular-nums">
-                      {formatLKR(editorTotals.subTotal)}
+                      {formatMoney(editorTotals.subTotal, docCurrency)}
                     </span>
                   </div>
 
@@ -2534,7 +3349,7 @@ export function QuotationsManagement({
                     <div className="flex items-center justify-between text-violet-800">
                       <span className="font-bold">Total Tax (VAT / SSCL)</span>
                       <span className="font-black tabular-nums">
-                        + {formatLKR(editorTotals.taxTotal)}
+                        + {formatMoney(editorTotals.taxTotal, docCurrency)}
                       </span>
                     </div>
                   )}
@@ -2558,10 +3373,10 @@ export function QuotationsManagement({
                         className="p-1.5 rounded-lg border border-slate-300 bg-white font-bold"
                       >
                         <option value="PERCENT">%</option>
-                        <option value="AMOUNT">LKR</option>
+                        <option value="AMOUNT">{docCurrency}</option>
                       </select>
                       <span className="w-28 text-right font-bold text-rose-600 tabular-nums">
-                        - {formatLKR(editorTotals.discAmt)}
+                        - {formatMoney(editorTotals.discAmt, docCurrency)}
                       </span>
                     </div>
                   </div>
@@ -2595,9 +3410,9 @@ export function QuotationsManagement({
                   </div>
 
                   <div className="flex items-center justify-between pt-3 border-t border-slate-300 text-sm">
-                    <span className="font-black text-slate-900">Total ( LKR )</span>
+                    <span className="font-black text-slate-900">Total ( {docCurrency} )</span>
                     <span className="font-black text-[#001a3d] text-base tabular-nums">
-                      {formatLKR(editorTotals.totalAmount)}
+                      {formatMoney(editorTotals.totalAmount, docCurrency)}
                     </span>
                   </div>
 
@@ -2663,9 +3478,9 @@ export function QuotationsManagement({
                       </div>
 
                       <div className="flex items-center justify-between bg-white p-3 rounded-xl border border-slate-200 text-sm">
-                        <span className="font-black text-slate-900">Balance Due ( LKR )</span>
+                        <span className="font-black text-slate-900">Balance Due ({docCurrency})</span>
                         <span className="font-black text-rose-700 tabular-nums">
-                          {formatLKR(editorTotals.balanceDue)}
+                          {formatMoney(editorTotals.balanceDue, docCurrency)}
                         </span>
                       </div>
                     </>
@@ -2702,34 +3517,37 @@ export function QuotationsManagement({
                 </button>
               </div>
               <div className="text-xs font-bold text-slate-700">
-                Total Amount: <span className="font-black text-slate-950">{formatLKR(editorTotals.totalAmount)}</span>
+                Total Amount: <span className="font-black text-slate-950">{formatMoney(editorTotals.totalAmount, docCurrency)}</span>
               </div>
             </div>
           </div>
         )}
       </dialog>
 
-      {/* DOCUMENT VIEWER & PDF DOWNLOAD MODAL */}
-      <DocumentPreviewModal
-        doc={previewDoc}
-        isPaidLocked={
-          previewDoc?.kind === 'INVOICE' ? isInvoicePaid(previewDoc.data) : false
-        }
-        isEditApproved={
-          previewDoc?.kind === 'INVOICE' ? hasApprovedInvoiceEdit(previewDoc.data) : false
-        }
-        onClose={() => setPreviewDoc(null)}
-        onEdit={() => {
-          if (!previewDoc) return;
-          if (previewDoc.kind === 'INVOICE') openEditInvoice(previewDoc.data);
-          else openEditQuote(previewDoc.data);
-        }}
-        onConvertToInvoice={(qt) => {
-          setPreviewDoc(null);
-          openNewInvoice(qt);
-        }}
-        onRecordPayment={handleRecordInvoicePayment}
-      />
+      {/* FALLBACK DOCUMENT VIEWER MODAL (Only outside Invoices/Quotes split-view) */}
+      {previewDoc &&
+        !(activeTab === 'invoices' && previewDoc.kind === 'INVOICE') &&
+        !(activeTab === 'quotes' && previewDoc.kind === 'QUOTE') && (
+          <DocumentPreviewModal
+            doc={previewDoc}
+            isPaidLocked={
+              previewDoc.kind === 'INVOICE' ? isInvoicePaid(previewDoc.data) : false
+            }
+            isEditApproved={
+              previewDoc.kind === 'INVOICE' ? hasApprovedInvoiceEdit(previewDoc.data) : false
+            }
+            onClose={() => setPreviewDoc(null)}
+            onEdit={() => {
+              if (previewDoc.kind === 'INVOICE') openEditInvoice(previewDoc.data);
+              else openEditQuote(previewDoc.data);
+            }}
+            onConvertToInvoice={(qt) => {
+              setPreviewDoc(null);
+              openNewInvoice(qt);
+            }}
+            onRecordPayment={handleRecordInvoicePayment}
+          />
+        )}
 
       {/* PAID INVOICE ADMIN APPROVAL REQUEST MODAL */}
       <dialog
@@ -2782,7 +3600,13 @@ export function QuotationsManagement({
                   {paidInvoiceRequestTarget.inv.customerName}
                 </div>
                 <div className="font-mono font-bold text-emerald-700">
-                  Paid Amount: {formatLKR(paidInvoiceRequestTarget.inv.totalAmount)}
+                  Paid Amount:{' '}
+                  {formatMoney(
+                    paidInvoiceRequestTarget.inv.totalAmount,
+                    paidInvoiceRequestTarget.inv.currency ||
+                      paidInvoiceRequestTarget.inv.lineItems[0]?.currency ||
+                      'LKR'
+                  )}
                 </div>
               </div>
 

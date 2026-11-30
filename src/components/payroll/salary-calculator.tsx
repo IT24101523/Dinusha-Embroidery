@@ -29,6 +29,7 @@ import {
 } from '@/actions/admin-users';
 import { LOCAL_APPROVAL_REQUESTS_KEY } from '@/components/admin/admin-user-management';
 import { AdminUnlockModal } from './admin-unlock-modal';
+import { PayrollMonthSelect, useSharedPayrollMonth } from './payroll-month-select';
 import {
   Save,
   CheckCircle2,
@@ -63,7 +64,7 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
     selectedEmployeeId || employees[0]?.id || ''
   );
   const [staffTypeFilter, setStaffTypeFilter] = useState<'ALL' | 'EPF' | 'NON_EPF'>('ALL');
-  const [month, setMonth] = useState<string>('October 2026');
+  const [month, setMonth] = useSharedPayrollMonth();
 
   const visibleEmployees = useMemo(() => {
     if (staffTypeFilter === 'EPF') return employees.filter((e) => !isNonEpfEmployee(e));
@@ -803,29 +804,9 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
 
           <div className="md:col-span-4">
             <label className="block text-[11px] font-bold text-slate-700 mb-1">
-              Payroll Month *
+              Payroll Month &amp; Year *
             </label>
-            <select
-              value={month}
-              onChange={(e) => setMonth(e.target.value)}
-              className="w-full px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-indigo-500 bg-white text-slate-900"
-            >
-              <option value="January 2026">January 2026</option>
-              <option value="February 2026">February 2026</option>
-              <option value="March 2026">March 2026</option>
-              <option value="April 2026">April 2026</option>
-              <option value="May 2026">May 2026</option>
-              <option value="June 2026">June 2026</option>
-              <option value="July 2026">July 2026</option>
-              <option value="August 2026">August 2026</option>
-              <option value="September 2026">September 2026</option>
-              <option value="October 2026">October 2026</option>
-              <option value="November 2026">November 2026</option>
-              <option value="December 2026">December 2026</option>
-              <option value="January 2027">January 2027</option>
-              <option value="February 2027">February 2027</option>
-              <option value="March 2027">March 2027</option>
-            </select>
+            <PayrollMonthSelect value={month} onChange={setMonth} variant="light" />
           </div>
 
           <div className="md:col-span-3">

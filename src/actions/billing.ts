@@ -1,6 +1,7 @@
 'use server';
 
 import { supabaseAdmin, formatSupabaseError } from '@/lib/supabase/admin';
+import { readCloudLedger, writeCloudLedger } from '@/lib/supabase/cloud-kv';
 import { checkErpSessionAction } from '@/actions/auth';
 import { recordAuditLog } from '@/lib/audit';
 
@@ -28,6 +29,8 @@ export interface BillingCatalogItem {
   defaultOrderQty?: number;
 }
 
+export type BillingCurrency = 'LKR' | 'USD' | 'EUR' | 'GBP';
+
 export interface BillingLineItem {
   id: string;
   styleCode: string;
@@ -40,6 +43,7 @@ export interface BillingLineItem {
   qty: number; // Final Billable Quantity
   unit: string;
   rate: number;
+  currency?: BillingCurrency;
   taxPercent: number;
   amount: number;
 }
@@ -65,6 +69,7 @@ export interface BillingQuote {
   salesperson: string;
   subject: string;
   status: QuoteStatusType;
+  currency?: BillingCurrency;
   lineItems: BillingLineItem[];
   subTotal: number;
   taxTotal?: number;
@@ -78,6 +83,20 @@ export interface BillingQuote {
   termsAndConditions: string;
   convertedInvoiceId: string | null;
   createdAt: string;
+}
+
+export interface BillingPaymentRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  recordedAt: string; // ISO timestamp
+  amount: number;
+  method: 'Cash' | 'Bank Transfer' | 'Cheque' | 'Card / Online' | string;
+  reference: string;
+  note?: string;
+  exchangeRateLkr?: number; // Optional actual bank conversion rate (e.g. 1 USD = 294.50 LKR)
+  voided?: boolean;
+  voidReason?: string;
+  voidedAt?: string;
 }
 
 export interface BillingInvoice {
@@ -101,6 +120,7 @@ export interface BillingInvoice {
   salesperson: string;
   subject: string;
   status: InvoiceStatusType;
+  currency?: BillingCurrency;
   lineItems: BillingLineItem[];
   subTotal: number;
   taxTotal?: number;
@@ -114,6 +134,7 @@ export interface BillingInvoice {
   balanceDue: number;
   paymentMethod?: 'Cash' | 'Bank Transfer' | 'Cheque' | 'Card / Online' | string;
   paymentReference?: string;
+  paymentHistory?: BillingPaymentRecord[];
   customerNotes: string;
   termsAndConditions: string;
   createdAt: string;
@@ -152,33 +173,137 @@ function isMissingTableError(err: unknown): boolean {
 
 function parseLineItems(raw: unknown): BillingLineItem[] {
   if (!Array.isArray(raw)) return [];
-  return raw.map((item, idx) => {
+  return raw
+    .filter((item) => {
+      const row = (item || {}) as Record<string, unknown>;
+      return row.__dinushaPaymentMeta !== true;
+    })
+    .map((item, idx) => {
+      const row = (item || {}) as Record<string, unknown>;
+      const orderQty = Number(row.orderQty) || 0;
+      const missingPanelsQty = Number(row.missingPanelsQty) || 0;
+      const damagedQty = Number(row.damagedQty) || 0;
+      const freeSampleQty = Number(row.freeSampleQty) || 0;
+      const qty = Number(row.qty) || 0;
+      const rate = Number(row.rate) || 0;
+      const taxPercent = Number(row.taxPercent) || 0;
+      const baseAmt = qty * rate;
+      const amount = Number(row.amount) || baseAmt + (baseAmt * taxPercent) / 100;
+      return {
+        id: String(row.id || `line-${idx}`),
+        styleCode: String(row.styleCode || ''),
+        itemName: String(row.itemName || ''),
+        description: String(row.description || ''),
+        orderQty,
+        missingPanelsQty,
+        damagedQty,
+        freeSampleQty,
+        qty,
+        unit: String(row.unit || 'pcs'),
+        rate,
+        currency: (['LKR', 'USD', 'EUR', 'GBP'].includes(String(row.currency))
+          ? String(row.currency)
+          : undefined) as BillingCurrency | undefined,
+        taxPercent,
+        amount,
+      };
+    });
+}
+
+function extractInvoicePaymentMeta(raw: unknown): {
+  currency?: BillingCurrency;
+  paymentMethod?: string;
+  paymentReference?: string;
+  paymentHistory: BillingPaymentRecord[];
+} {
+  if (!Array.isArray(raw)) return { paymentHistory: [] };
+  const metaRow = raw.find((item) => {
     const row = (item || {}) as Record<string, unknown>;
-    const orderQty = Number(row.orderQty) || 0;
-    const missingPanelsQty = Number(row.missingPanelsQty) || 0;
-    const damagedQty = Number(row.damagedQty) || 0;
-    const freeSampleQty = Number(row.freeSampleQty) || 0;
-    const qty = Number(row.qty) || 0;
-    const rate = Number(row.rate) || 0;
-    const taxPercent = Number(row.taxPercent) || 0;
-    const baseAmt = qty * rate;
-    const amount = Number(row.amount) || baseAmt + (baseAmt * taxPercent) / 100;
-    return {
-      id: String(row.id || `line-${idx}`),
-      styleCode: String(row.styleCode || ''),
-      itemName: String(row.itemName || ''),
-      description: String(row.description || ''),
-      orderQty,
-      missingPanelsQty,
-      damagedQty,
-      freeSampleQty,
-      qty,
-      unit: String(row.unit || 'pcs'),
-      rate,
-      taxPercent,
-      amount,
-    };
-  });
+    return row.__dinushaPaymentMeta === true;
+  }) as Record<string, unknown> | undefined;
+
+  if (!metaRow) return { paymentHistory: [] };
+
+  const rawHistory = Array.isArray(metaRow.paymentHistory) ? metaRow.paymentHistory : [];
+  const paymentHistory: BillingPaymentRecord[] = rawHistory
+    .map((entry, idx) => {
+      const e = (entry || {}) as Record<string, unknown>;
+      return {
+        id: String(e.id || `pmt-${idx}`),
+        date: String(e.date || ''),
+        recordedAt: String(e.recordedAt || ''),
+        amount: Number(e.amount) || 0,
+        method: String(e.method || 'Cash'),
+        reference: String(e.reference || ''),
+        note: e.note ? String(e.note) : undefined,
+        exchangeRateLkr: Number(e.exchangeRateLkr) > 0 ? Number(e.exchangeRateLkr) : undefined,
+        voided: Boolean(e.voided),
+        voidReason: e.voidReason ? String(e.voidReason) : undefined,
+        voidedAt: e.voidedAt ? String(e.voidedAt) : undefined,
+      };
+    })
+    .filter((p) => p.amount > 0);
+
+  const curStr = String(metaRow.currency || '');
+  const currency = (['LKR', 'USD', 'EUR', 'GBP'].includes(curStr)
+    ? curStr
+    : undefined) as BillingCurrency | undefined;
+
+  return {
+    currency,
+    paymentMethod: metaRow.paymentMethod ? String(metaRow.paymentMethod) : undefined,
+    paymentReference: metaRow.paymentReference ? String(metaRow.paymentReference) : undefined,
+    paymentHistory,
+  };
+}
+
+const BILLING_CLOUD_KEY = 'billing_bundle_v1';
+
+interface CloudBillingStore {
+  customers: BillingCustomer[];
+  items: BillingCatalogItem[];
+  quotes: BillingQuote[];
+  invoices: BillingInvoice[];
+}
+
+const EMPTY_CLOUD_BILLING: CloudBillingStore = {
+  customers: [],
+  items: [],
+  quotes: [],
+  invoices: [],
+};
+
+export async function syncLocalBillingToCloudAction(input: CloudBillingStore): Promise<{
+  success: boolean;
+  data?: BillingBundle;
+}> {
+  const auth = await ensureBillingSession();
+  if (!auth.ok) return { success: false };
+
+  const current = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
+  if (!current.cloudReady) return { success: false };
+
+  const mergeById = <T extends { id: string }>(cloudArr: T[], localArr: T[]): T[] => {
+    const map = new Map<string, T>();
+    cloudArr.forEach((x) => map.set(x.id, x));
+    localArr.forEach((x) => {
+      if (!map.has(x.id)) map.set(x.id, x);
+    });
+    return Array.from(map.values());
+  };
+
+  const merged: CloudBillingStore = {
+    customers: mergeById(current.data.customers || [], input.customers || []),
+    items: mergeById(current.data.items || [], input.items || []),
+    quotes: mergeById(current.data.quotes || [], input.quotes || []),
+    invoices: mergeById(current.data.invoices || [], input.invoices || []),
+  };
+
+  await writeCloudLedger(BILLING_CLOUD_KEY, merged);
+  return {
+    success: true,
+    data: { cloudReady: true, ...merged },
+  };
 }
 
 export async function fetchBillingBundleAction(): Promise<{
@@ -200,14 +325,18 @@ export async function fetchBillingBundleAction(): Promise<{
     const firstErr = custRes.error || itemRes.error || quoteRes.error || invRes.error;
     if (firstErr) {
       if (isMissingTableError(firstErr)) {
+        const cloud = await readCloudLedger<CloudBillingStore>(
+          BILLING_CLOUD_KEY,
+          EMPTY_CLOUD_BILLING
+        );
         return {
           success: true,
           data: {
-            cloudReady: false,
-            customers: [],
-            items: [],
-            quotes: [],
-            invoices: [],
+            cloudReady: cloud.cloudReady,
+            customers: cloud.data.customers || [],
+            items: cloud.data.items || [],
+            quotes: cloud.data.quotes || [],
+            invoices: cloud.data.invoices || [],
           },
         };
       }
@@ -241,62 +370,74 @@ export async function fetchBillingBundleAction(): Promise<{
           unit: String(i.unit || 'pcs'),
           source: 'CUSTOM',
         })),
-        quotes: (quoteRes.data || []).map((q) => ({
-          id: String(q.id),
-          quoteNumber: String(q.quote_number || ''),
-          referenceNumber: String(q.reference_number || ''),
-          customerId: String(q.customer_id || ''),
-          customerName: String(q.customer_name || ''),
-          companyName: String(q.company_name || ''),
-          billingAddress: String(q.billing_address || ''),
-          quoteDate: String(q.quote_date || ''),
-          expiryDate: String(q.expiry_date || ''),
-          salesperson: String(q.salesperson || ''),
-          subject: String(q.subject || ''),
-          status: (q.status || 'DRAFT') as QuoteStatusType,
-          lineItems: parseLineItems(q.line_items),
-          subTotal: Number(q.sub_total) || 0,
-          discountValue: Number(q.discount_value) || 0,
-          discountType: q.discount_type === 'AMOUNT' ? 'AMOUNT' : 'PERCENT',
-          shippingCharges: Number(q.shipping_charges) || 0,
-          adjustmentLabel: String(q.adjustment_label || 'Free T-shirt / Sample Adj.'),
-          adjustmentAmount: Number(q.adjustment_amount) || 0,
-          totalAmount: Number(q.total_amount) || 0,
-          customerNotes: String(q.customer_notes || ''),
-          termsAndConditions: String(q.terms_and_conditions || DEFAULT_DINUSHA_TERMS),
-          convertedInvoiceId: q.converted_invoice_id ? String(q.converted_invoice_id) : null,
-          createdAt: String(q.created_at || ''),
-        })),
-        invoices: (invRes.data || []).map((inv) => ({
-          id: String(inv.id),
-          invoiceNumber: String(inv.invoice_number || ''),
-          orderNumber: String(inv.order_number || ''),
-          quoteNumber: String(inv.quote_number || ''),
-          customerId: String(inv.customer_id || ''),
-          customerName: String(inv.customer_name || ''),
-          companyName: String(inv.company_name || ''),
-          billingAddress: String(inv.billing_address || ''),
-          shippingAddress: String(inv.shipping_address || ''),
-          invoiceDate: String(inv.invoice_date || ''),
-          paymentTerms: String(inv.payment_terms || 'Due On Receipt'),
-          dueDate: String(inv.due_date || ''),
-          salesperson: String(inv.salesperson || ''),
-          subject: String(inv.subject || ''),
-          status: (inv.status || 'DRAFT') as InvoiceStatusType,
-          lineItems: parseLineItems(inv.line_items),
-          subTotal: Number(inv.sub_total) || 0,
-          discountValue: Number(inv.discount_value) || 0,
-          discountType: inv.discount_type === 'AMOUNT' ? 'AMOUNT' : 'PERCENT',
-          shippingCharges: Number(inv.shipping_charges) || 0,
-          adjustmentLabel: String(inv.adjustment_label || 'Damage / Sample Deduction'),
-          adjustmentAmount: Number(inv.adjustment_amount) || 0,
-          totalAmount: Number(inv.total_amount) || 0,
-          amountPaid: Number(inv.amount_paid) || 0,
-          balanceDue: Number(inv.balance_due) || 0,
-          customerNotes: String(inv.customer_notes || ''),
-          termsAndConditions: String(inv.terms_and_conditions || DEFAULT_DINUSHA_TERMS),
-          createdAt: String(inv.created_at || ''),
-        })),
+        quotes: (quoteRes.data || []).map((q) => {
+          const parsedLines = parseLineItems(q.line_items);
+          return {
+            id: String(q.id),
+            quoteNumber: String(q.quote_number || ''),
+            referenceNumber: String(q.reference_number || ''),
+            customerId: String(q.customer_id || ''),
+            customerName: String(q.customer_name || ''),
+            companyName: String(q.company_name || ''),
+            billingAddress: String(q.billing_address || ''),
+            quoteDate: String(q.quote_date || ''),
+            expiryDate: String(q.expiry_date || ''),
+            salesperson: String(q.salesperson || ''),
+            subject: String(q.subject || ''),
+            status: (q.status || 'DRAFT') as QuoteStatusType,
+            currency: parsedLines[0]?.currency || 'LKR',
+            lineItems: parsedLines,
+            subTotal: Number(q.sub_total) || 0,
+            discountValue: Number(q.discount_value) || 0,
+            discountType: q.discount_type === 'AMOUNT' ? 'AMOUNT' : 'PERCENT',
+            shippingCharges: Number(q.shipping_charges) || 0,
+            adjustmentLabel: String(q.adjustment_label || 'Free T-shirt / Sample Adj.'),
+            adjustmentAmount: Number(q.adjustment_amount) || 0,
+            totalAmount: Number(q.total_amount) || 0,
+            customerNotes: String(q.customer_notes || ''),
+            termsAndConditions: String(q.terms_and_conditions || DEFAULT_DINUSHA_TERMS),
+            convertedInvoiceId: q.converted_invoice_id ? String(q.converted_invoice_id) : null,
+            createdAt: String(q.created_at || ''),
+          };
+        }),
+        invoices: (invRes.data || []).map((inv) => {
+          const parsedLines = parseLineItems(inv.line_items);
+          const payMeta = extractInvoicePaymentMeta(inv.line_items);
+          return {
+            id: String(inv.id),
+            invoiceNumber: String(inv.invoice_number || ''),
+            orderNumber: String(inv.order_number || ''),
+            quoteNumber: String(inv.quote_number || ''),
+            customerId: String(inv.customer_id || ''),
+            customerName: String(inv.customer_name || ''),
+            companyName: String(inv.company_name || ''),
+            billingAddress: String(inv.billing_address || ''),
+            shippingAddress: String(inv.shipping_address || ''),
+            invoiceDate: String(inv.invoice_date || ''),
+            paymentTerms: String(inv.payment_terms || 'Due On Receipt'),
+            dueDate: String(inv.due_date || ''),
+            salesperson: String(inv.salesperson || ''),
+            subject: String(inv.subject || ''),
+            status: (inv.status || 'DRAFT') as InvoiceStatusType,
+            currency: payMeta.currency || parsedLines[0]?.currency || 'LKR',
+            lineItems: parsedLines,
+            subTotal: Number(inv.sub_total) || 0,
+            discountValue: Number(inv.discount_value) || 0,
+            discountType: inv.discount_type === 'AMOUNT' ? 'AMOUNT' : 'PERCENT',
+            shippingCharges: Number(inv.shipping_charges) || 0,
+            adjustmentLabel: String(inv.adjustment_label || 'Damage / Sample Deduction'),
+            adjustmentAmount: Number(inv.adjustment_amount) || 0,
+            totalAmount: Number(inv.total_amount) || 0,
+            amountPaid: Number(inv.amount_paid) || 0,
+            balanceDue: Number(inv.balance_due) || 0,
+            paymentMethod: payMeta.paymentMethod,
+            paymentReference: payMeta.paymentReference,
+            paymentHistory: payMeta.paymentHistory,
+            customerNotes: String(inv.customer_notes || ''),
+            termsAndConditions: String(inv.terms_and_conditions || DEFAULT_DINUSHA_TERMS),
+            createdAt: String(inv.created_at || ''),
+          };
+        }),
       },
     };
   } catch (err) {
@@ -328,7 +469,21 @@ export async function saveBillingCustomerAction(
     .single();
 
   if (error) {
-    if (isMissingTableError(error)) return { success: true };
+    if (isMissingTableError(error)) {
+      const created: BillingCustomer = {
+        ...input,
+        id: `cloud-cust-${Date.now()}`,
+        source: 'CUSTOM',
+      };
+      const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
+      if (store.cloudReady) {
+        await writeCloudLedger(BILLING_CLOUD_KEY, {
+          ...store.data,
+          customers: [created, ...(store.data.customers || [])],
+        });
+      }
+      return { success: true, data: created };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 
@@ -368,7 +523,21 @@ export async function saveBillingCatalogItemAction(
     .single();
 
   if (error) {
-    if (isMissingTableError(error)) return { success: true };
+    if (isMissingTableError(error)) {
+      const created: BillingCatalogItem = {
+        ...input,
+        id: `cloud-item-${Date.now()}`,
+        source: 'CUSTOM',
+      };
+      const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
+      if (store.cloudReady) {
+        await writeCloudLedger(BILLING_CLOUD_KEY, {
+          ...store.data,
+          items: [created, ...(store.data.items || [])],
+        });
+      }
+      return { success: true, data: created };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 
@@ -418,14 +587,32 @@ export async function saveBillingQuoteAction(
     converted_invoice_id: input.convertedInvoiceId,
   };
 
-  const query = input.id && !input.id.startsWith('local-')
+  const query = input.id && !input.id.startsWith('local-') && !input.id.startsWith('cloud-')
     ? supabaseAdmin.from('billing_quotes').update(rowPayload).eq('id', input.id).select('*').single()
     : supabaseAdmin.from('billing_quotes').insert(rowPayload).select('*').single();
 
   const { data, error } = await query;
 
   if (error) {
-    if (isMissingTableError(error)) return { success: true };
+    if (isMissingTableError(error)) {
+      const savedQuote: BillingQuote = {
+        ...input,
+        id: input.id || `cloud-qt-${Date.now()}`,
+        createdAt: new Date().toISOString(),
+      };
+      const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
+      if (store.cloudReady) {
+        const list = store.data.quotes || [];
+        const exists = list.some((q) => q.id === savedQuote.id);
+        await writeCloudLedger(BILLING_CLOUD_KEY, {
+          ...store.data,
+          quotes: exists
+            ? list.map((q) => (q.id === savedQuote.id ? savedQuote : q))
+            : [savedQuote, ...list],
+        });
+      }
+      return { success: true, data: savedQuote };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 
@@ -498,6 +685,17 @@ export async function saveBillingInvoiceAction(
     }
   }
 
+  const persistedLineItems: unknown[] = [
+    ...input.lineItems,
+    {
+      __dinushaPaymentMeta: true,
+      currency: input.currency || input.lineItems[0]?.currency || 'LKR',
+      paymentMethod: input.paymentMethod || '',
+      paymentReference: input.paymentReference || '',
+      paymentHistory: input.paymentHistory || [],
+    },
+  ];
+
   const rowPayload = {
     invoice_number: input.invoiceNumber,
     order_number: input.orderNumber,
@@ -513,7 +711,7 @@ export async function saveBillingInvoiceAction(
     salesperson: input.salesperson,
     subject: input.subject,
     status: input.status,
-    line_items: input.lineItems,
+    line_items: persistedLineItems,
     sub_total: input.subTotal,
     discount_value: input.discountValue,
     discount_type: input.discountType,
@@ -527,17 +725,48 @@ export async function saveBillingInvoiceAction(
     terms_and_conditions: input.termsAndConditions,
   };
 
-  const query = input.id && !input.id.startsWith('local-')
+  const query = input.id && !input.id.startsWith('local-') && !input.id.startsWith('cloud-')
     ? supabaseAdmin.from('billing_invoices').update(rowPayload).eq('id', input.id).select('*').single()
     : supabaseAdmin.from('billing_invoices').insert(rowPayload).select('*').single();
 
   const { data, error } = await query;
 
   if (error) {
-    if (isMissingTableError(error)) return { success: true };
+    if (isMissingTableError(error)) {
+      const savedInvoice: BillingInvoice = {
+        ...input,
+        id: input.id || `cloud-inv-${Date.now()}`,
+        createdAt: new Date().toISOString(),
+      };
+      const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
+      if (store.cloudReady) {
+        const list = store.data.invoices || [];
+        const exists = list.some((i) => i.id === savedInvoice.id);
+        await writeCloudLedger(BILLING_CLOUD_KEY, {
+          ...store.data,
+          invoices: exists
+            ? list.map((i) => (i.id === savedInvoice.id ? savedInvoice : i))
+            : [savedInvoice, ...list],
+        });
+      }
+      const docCur = input.currency || input.lineItems[0]?.currency || 'LKR';
+      await recordAuditLog({
+        actor: {
+          userId: auth.session.userId,
+          email: auth.session.email,
+          role: auth.session.role,
+        },
+        module: 'quotations',
+        action: 'save_invoice',
+        summary: `Saved invoice ${input.invoiceNumber} for ${input.customerName} (Total: ${docCur} ${input.totalAmount.toLocaleString()}, Paid: ${docCur} ${input.amountPaid.toLocaleString()}, Balance: ${docCur} ${input.balanceDue.toLocaleString()})`,
+        metadata: { invoiceNumber: input.invoiceNumber, currency: docCur },
+      });
+      return { success: true, data: savedInvoice };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 
+  const docCur = input.currency || input.lineItems[0]?.currency || 'LKR';
   await recordAuditLog({
     actor: {
       userId: auth.session.userId,
@@ -546,8 +775,12 @@ export async function saveBillingInvoiceAction(
     },
     module: 'quotations',
     action: 'save_invoice',
-    summary: `Saved invoice ${input.invoiceNumber} for ${input.customerName} (Total: LKR ${input.totalAmount.toLocaleString()}, Balance: LKR ${input.balanceDue.toLocaleString()})`,
-    metadata: { invoiceNumber: input.invoiceNumber },
+    summary: `Saved invoice ${input.invoiceNumber} for ${input.customerName} (Total: ${docCur} ${input.totalAmount.toLocaleString()}, Paid: ${docCur} ${input.amountPaid.toLocaleString()}, Balance: ${docCur} ${input.balanceDue.toLocaleString()})`,
+    metadata: {
+      invoiceNumber: input.invoiceNumber,
+      currency: docCur,
+      paymentCount: (input.paymentHistory || []).length,
+    },
   });
 
   return {
@@ -567,7 +800,30 @@ export async function deleteBillingDocumentAction(
   const auth = await ensureBillingSession();
   if (!auth.ok) return { success: false, error: auth.error };
 
-  if (id.startsWith('local-')) return { success: true };
+  if (id.startsWith('local-') || id.startsWith('cloud-')) {
+    const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
+    if (store.cloudReady) {
+      await writeCloudLedger(BILLING_CLOUD_KEY, {
+        customers:
+          table === 'billing_customers'
+            ? (store.data.customers || []).filter((c) => c.id !== id)
+            : store.data.customers || [],
+        items:
+          table === 'billing_items'
+            ? (store.data.items || []).filter((i) => i.id !== id)
+            : store.data.items || [],
+        quotes:
+          table === 'billing_quotes'
+            ? (store.data.quotes || []).filter((q) => q.id !== id)
+            : store.data.quotes || [],
+        invoices:
+          table === 'billing_invoices'
+            ? (store.data.invoices || []).filter((inv) => inv.id !== id)
+            : store.data.invoices || [],
+      });
+    }
+    return { success: true };
+  }
 
   if (table === 'billing_invoices') {
     const { data: existingInv } = await supabaseAdmin
@@ -612,7 +868,30 @@ export async function deleteBillingDocumentAction(
 
   const { error } = await supabaseAdmin.from(table).delete().eq('id', id);
   if (error) {
-    if (isMissingTableError(error)) return { success: true };
+    if (isMissingTableError(error)) {
+      const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
+      if (store.cloudReady) {
+        await writeCloudLedger(BILLING_CLOUD_KEY, {
+          customers:
+            table === 'billing_customers'
+              ? (store.data.customers || []).filter((c) => c.id !== id)
+              : store.data.customers || [],
+          items:
+            table === 'billing_items'
+              ? (store.data.items || []).filter((i) => i.id !== id)
+              : store.data.items || [],
+          quotes:
+            table === 'billing_quotes'
+              ? (store.data.quotes || []).filter((q) => q.id !== id)
+              : store.data.quotes || [],
+          invoices:
+            table === 'billing_invoices'
+              ? (store.data.invoices || []).filter((inv) => inv.id !== id)
+              : store.data.invoices || [],
+        });
+      }
+      return { success: true };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 

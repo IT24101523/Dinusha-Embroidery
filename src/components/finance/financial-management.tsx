@@ -34,6 +34,7 @@ import {
   deleteFinanceRecordAction,
   fetchFinanceBundleAction,
   importErpPayrollMonthAction,
+  syncLocalFinanceToCloudAction,
   toggleFinanceRevenueStatusAction,
   toggleFinanceSalaryStatusAction,
   type FinanceCogsLog,
@@ -41,6 +42,11 @@ import {
   type FinanceRevenueLog,
   type FinanceSalaryLog,
 } from '@/actions/finance';
+import {
+  fetchBillingBundleAction,
+  syncLocalBillingToCloudAction,
+  type BillingInvoice,
+} from '@/actions/billing';
 import { PnlComboChart, type MonthlyChartPoint } from './pnl-combo-chart';
 import {
   COGS_CATEGORIES,
@@ -48,7 +54,7 @@ import {
   type FinanceStyleOption,
 } from './finance-seed';
 
-export type FinanceSubTab = 'dashboard' | 'revenue' | 'salary' | 'cogs' | 'expense';
+export type FinanceSubTab = 'dashboard' | 'revenue' | 'salary';
 type PeriodFilterType = 'monthly' | 'weekly' | 'daily';
 
 interface ProductionStyleLite {
@@ -70,6 +76,7 @@ interface FinancialManagementProps {
   productionStyles?: ProductionStyleLite[];
   productionMachines?: ProductionMachineLite[];
   externalSubTab?: FinanceSubTab;
+  onOpenExpensesTab?: (tab: 'cogs' | 'expense') => void;
 }
 
 interface ToastItem {
@@ -89,13 +96,24 @@ const STORAGE_KEYS = {
   cogs: 'dinusha_cogs_logs_v3',
   opex: 'dinusha_opex_logs_v3',
   rates: 'dinusha_fx_rates_v3',
+  billingInvoices: 'dinusha_billing_invoices_v3',
 };
 
-function formatLKR(amount: number, decimals = 2): string {
-  return `LKR ${Number(amount || 0).toLocaleString(undefined, {
+function normalizeCurrency(raw?: string | null): 'LKR' | 'USD' | 'EUR' | 'GBP' {
+  const up = String(raw || 'LKR').trim().toUpperCase();
+  if (up === 'USD' || up === 'EUR' || up === 'GBP') return up;
+  return 'LKR';
+}
+
+function formatMoney(amount: number, currency = 'LKR', decimals = 2): string {
+  return `${currency} ${Number(amount || 0).toLocaleString(undefined, {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   })}`;
+}
+
+function formatLKR(amount: number, decimals = 2): string {
+  return formatMoney(amount, 'LKR', decimals);
 }
 
 function formatCompactLKR(amount: number): string {
@@ -141,6 +159,7 @@ export function FinancialManagement({
   productionStyles = [],
   productionMachines = [],
   externalSubTab,
+  onOpenExpensesTab,
 }: FinancialManagementProps) {
   const [activeSubTab, setActiveSubTab] = useState<FinanceSubTab>(externalSubTab || 'dashboard');
 
@@ -167,6 +186,7 @@ export function FinancialManagement({
 
   // Ledgers (real data only — no dummy seed data)
   const [revenueLogs, setRevenueLogs] = useState<FinanceRevenueLog[]>([]);
+  const [billingInvoices, setBillingInvoices] = useState<BillingInvoice[]>([]);
   const [salaryLogs, setSalaryLogs] = useState<FinanceSalaryLog[]>([]);
   const [erpPayrollLogs, setErpPayrollLogs] = useState<FinanceSalaryLog[]>([]);
   const [cogsLogs, setCogsLogs] = useState<FinanceCogsLog[]>([]);
@@ -268,30 +288,95 @@ export function FinancialManagement({
         setRateGBP(savedRates.gbp || 385);
       }
 
-      const res = await fetchFinanceBundleAction();
+      const [res, billingRes] = await Promise.all([
+        fetchFinanceBundleAction(),
+        fetchBillingBundleAction().catch(() => ({ success: false as const, data: undefined })),
+      ]);
       if (!active) return;
+
+      const localRev = safeReadStorage<FinanceRevenueLog[]>(STORAGE_KEYS.revenue, []);
+      const localSal = safeReadStorage<FinanceSalaryLog[]>(STORAGE_KEYS.salary, []);
+      const localCogs = safeReadStorage<FinanceCogsLog[]>(STORAGE_KEYS.cogs, []);
+      const localOpex = safeReadStorage<FinanceOpexLog[]>(STORAGE_KEYS.opex, []);
+      const localInvs = safeReadStorage<BillingInvoice[]>(STORAGE_KEYS.billingInvoices, []);
 
       if (res.success && res.data) {
         setErpPayrollLogs(res.data.erpPayrollLogs || []);
         if (res.data.cloudReady) {
           setCloudReady(true);
-          setRevenueLogs(res.data.revenueLogs);
-          setSalaryLogs(res.data.salaryLogs);
-          setCogsLogs(res.data.cogsLogs);
-          setOpexLogs(res.data.opexLogs);
+          const mergeById = <T extends { id: string }>(cloudArr: T[], locArr: T[]): T[] => {
+            const map = new Map<string, T>();
+            cloudArr.forEach((x) => map.set(x.id, x));
+            locArr.forEach((x) => {
+              if (!map.has(x.id)) map.set(x.id, x);
+            });
+            return Array.from(map.values());
+          };
+          const mergedRev = mergeById(res.data.revenueLogs, localRev);
+          const mergedSal = mergeById(res.data.salaryLogs, localSal);
+          const mergedCogs = mergeById(res.data.cogsLogs, localCogs);
+          const mergedOpex = mergeById(res.data.opexLogs, localOpex);
+
+          setRevenueLogs(mergedRev);
+          setSalaryLogs(mergedSal);
+          setCogsLogs(mergedCogs);
+          setOpexLogs(mergedOpex);
+
+          if (
+            mergedRev.length > res.data.revenueLogs.length ||
+            mergedCogs.length > res.data.cogsLogs.length ||
+            mergedOpex.length > res.data.opexLogs.length
+          ) {
+            syncLocalFinanceToCloudAction({
+              revenueLogs: mergedRev,
+              salaryLogs: mergedSal,
+              cogsLogs: mergedCogs,
+              opexLogs: mergedOpex,
+            }).catch(() => {});
+          }
         } else {
           setCloudReady(false);
-          setRevenueLogs(safeReadStorage(STORAGE_KEYS.revenue, []));
-          setSalaryLogs(safeReadStorage(STORAGE_KEYS.salary, []));
-          setCogsLogs(safeReadStorage(STORAGE_KEYS.cogs, []));
-          setOpexLogs(safeReadStorage(STORAGE_KEYS.opex, []));
+          setRevenueLogs(localRev);
+          setSalaryLogs(localSal);
+          setCogsLogs(localCogs);
+          setOpexLogs(localOpex);
         }
       }
+
+      if (billingRes.success && billingRes.data?.cloudReady) {
+        const cloudInvs = billingRes.data.invoices || [];
+        const invMap = new Map<string, BillingInvoice>();
+        cloudInvs.forEach((i) => invMap.set(i.id, i));
+        localInvs.forEach((i) => {
+          if (!invMap.has(i.id)) invMap.set(i.id, i);
+        });
+        const mergedInvs = Array.from(invMap.values());
+        setBillingInvoices(mergedInvs);
+        if (mergedInvs.length > cloudInvs.length) {
+          syncLocalBillingToCloudAction({
+            customers: billingRes.data.customers || [],
+            items: billingRes.data.items || [],
+            quotes: billingRes.data.quotes || [],
+            invoices: mergedInvs,
+          }).catch(() => {});
+        }
+      } else {
+        setBillingInvoices(localInvs);
+      }
+
       setIsLoading(false);
     }
     init();
+
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.key === STORAGE_KEYS.billingInvoices) {
+        setBillingInvoices(safeReadStorage<BillingInvoice[]>(STORAGE_KEYS.billingInvoices, []));
+      }
+    };
+    window.addEventListener('storage', handleStorageSync);
     return () => {
       active = false;
+      window.removeEventListener('storage', handleStorageSync);
     };
   }, []);
 
@@ -383,24 +468,134 @@ export function FinancialManagement({
     [revenueLogs, filterType, filterMonth, filterWeek, filterDate]
   );
 
+  const filteredBillingInvoices = useMemo(
+    () =>
+      billingInvoices
+        .filter((inv) => {
+          if (inv.status === 'VOID') return false;
+          if (isDateInFilter(inv.invoiceDate)) return true;
+          if (
+            inv.paymentHistory &&
+            inv.paymentHistory.some((pmt) => isDateInFilter(pmt.date || inv.invoiceDate))
+          ) {
+            return true;
+          }
+          return false;
+        })
+        .sort((a, b) => (b.invoiceDate || '').localeCompare(a.invoiceDate || '')),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [billingInvoices, filterType, filterMonth, filterWeek, filterDate]
+  );
+
   const revenueMetrics = useMemo(() => {
     let totalRev = 0;
     let receivedRev = 0;
     let pendingRev = 0;
     let totalQty = 0;
+    const receivedByCur: Record<'LKR' | 'USD' | 'EUR' | 'GBP', number> = {
+      LKR: 0,
+      USD: 0,
+      EUR: 0,
+      GBP: 0,
+    };
+    const pendingByCur: Record<'LKR' | 'USD' | 'EUR' | 'GBP', number> = {
+      LKR: 0,
+      USD: 0,
+      EUR: 0,
+      GBP: 0,
+    };
     const machTotals: Record<string, number> = {};
-    const styleTotals: Record<string, { rev: number; qty: number }> = {};
+    const styleTotals: Record<
+      string,
+      { rev: number; qty: number; byCur: Record<'LKR' | 'USD' | 'EUR' | 'GBP', number> }
+    > = {};
 
+    // 1. Manual Machine Revenue Logs
     filteredRevenue.forEach((log) => {
-      const gross = calcRevenueLKR(log);
+      const styleObj = availableStyles.find((s) => s.code === log.styleCode) || {
+        price: 0,
+        currency: 'LKR',
+      };
+      const cur = normalizeCurrency(styleObj.currency);
+      const nativeAmt = Number(log.qty) * Number(styleObj.price);
+      const gross = nativeAmt * getExchangeRate(cur);
       totalRev += gross;
-      if (log.paymentStatus === 'Received') receivedRev += gross;
-      else pendingRev += gross;
+      if (log.paymentStatus === 'Received') {
+        receivedRev += gross;
+        receivedByCur[cur] += nativeAmt;
+      } else {
+        pendingRev += gross;
+        pendingByCur[cur] += nativeAmt;
+      }
       totalQty += log.qty;
       machTotals[log.machine] = (machTotals[log.machine] || 0) + gross;
-      if (!styleTotals[log.styleCode]) styleTotals[log.styleCode] = { rev: 0, qty: 0 };
+      if (!styleTotals[log.styleCode]) {
+        styleTotals[log.styleCode] = { rev: 0, qty: 0, byCur: { LKR: 0, USD: 0, EUR: 0, GBP: 0 } };
+      }
       styleTotals[log.styleCode].rev += gross;
       styleTotals[log.styleCode].qty += log.qty;
+      styleTotals[log.styleCode].byCur[cur] += nativeAmt;
+    });
+
+    // 2. Synced Billing Invoices & Installment Customer Payments
+    billingInvoices.forEach((inv) => {
+      if (inv.status === 'VOID') return;
+      const cur = normalizeCurrency(inv.currency || inv.lineItems[0]?.currency);
+      const fx = getExchangeRate(cur);
+
+      // Received Income attributed to exact installment payment date
+      // Received Income attributed to exact installment payment date & actual bank FX rate
+      let invPaidNativeInPeriod = 0;
+      let invPaidLkrInPeriod = 0;
+      if (inv.paymentHistory && inv.paymentHistory.length > 0) {
+        inv.paymentHistory.forEach((pmt) => {
+          if (pmt.voided) return;
+          if (isDateInFilter(pmt.date || inv.invoiceDate)) {
+            const pAmt = Math.max(0, Number(pmt.amount) || 0);
+            const pFx =
+              cur !== 'LKR' && pmt.exchangeRateLkr && pmt.exchangeRateLkr > 0
+                ? pmt.exchangeRateLkr
+                : fx;
+            invPaidNativeInPeriod += pAmt;
+            invPaidLkrInPeriod += pAmt * pFx;
+          }
+        });
+      } else if (Number(inv.amountPaid) > 0 && isDateInFilter(inv.invoiceDate)) {
+        invPaidNativeInPeriod = Math.max(0, Number(inv.amountPaid) || 0);
+        invPaidLkrInPeriod = invPaidNativeInPeriod * fx;
+      }
+
+      if (invPaidNativeInPeriod > 0) {
+        receivedRev += invPaidLkrInPeriod;
+        totalRev += invPaidLkrInPeriod;
+        receivedByCur[cur] += invPaidNativeInPeriod;
+      }
+
+      // Pending Receivables attributed to invoice issue date
+      if (isDateInFilter(inv.invoiceDate)) {
+        const balNative = Math.max(0, Number(inv.balanceDue) || 0);
+        if (balNative > 0) {
+          const balLkr = balNative * fx;
+          pendingRev += balLkr;
+          totalRev += balLkr;
+          pendingByCur[cur] += balNative;
+        }
+
+        // Line items contribute to Top Revenue Generating Styles & Volume
+        (inv.lineItems || []).forEach((line) => {
+          const lineQty = Number(line.qty) || 0;
+          const lineNative = Number(line.amount) || 0;
+          const lineAmtLkr = lineNative * fx;
+          totalQty += lineQty;
+          const code = line.styleCode || inv.orderNumber || line.itemName || inv.invoiceNumber;
+          if (!styleTotals[code]) {
+            styleTotals[code] = { rev: 0, qty: 0, byCur: { LKR: 0, USD: 0, EUR: 0, GBP: 0 } };
+          }
+          styleTotals[code].rev += lineAmtLkr;
+          styleTotals[code].qty += lineQty;
+          styleTotals[code].byCur[cur] += lineNative;
+        });
+      }
     });
 
     const topMachine =
@@ -408,13 +603,45 @@ export function FinancialManagement({
     const topStyle =
       Object.entries(styleTotals).sort((a, b) => b[1].rev - a[1].rev)[0]?.[0] || '-';
 
-    return { totalRev, receivedRev, pendingRev, totalQty, topMachine, topStyle, styleTotals };
+    return {
+      totalRev,
+      receivedRev,
+      pendingRev,
+      receivedByCur,
+      pendingByCur,
+      totalQty,
+      topMachine,
+      topStyle,
+      styleTotals,
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filteredRevenue, rateUSD, rateEUR, rateGBP, availableStyles]);
+  }, [
+    filteredRevenue,
+    billingInvoices,
+    filterType,
+    filterMonth,
+    filterWeek,
+    filterDate,
+    rateUSD,
+    rateEUR,
+    rateGBP,
+    availableStyles,
+  ]);
 
   const combinedSalaryLogs = useMemo(() => {
-    return erpPayrollLogs;
-  }, [erpPayrollLogs]);
+    const merged: FinanceSalaryLog[] = [...erpPayrollLogs];
+    const seen = new Set(
+      erpPayrollLogs.map((s) => `${s.month}::${s.name.trim().toLowerCase()}`)
+    );
+    salaryLogs.forEach((s) => {
+      const key = `${s.month}::${s.name.trim().toLowerCase()}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(s);
+      }
+    });
+    return merged;
+  }, [erpPayrollLogs, salaryLogs]);
 
   const monthSalaries = useMemo(
     () => combinedSalaryLogs.filter((s) => s.month === activeBaseMonth),
@@ -488,19 +715,72 @@ export function FinancialManagement({
   const profitMargin =
     revenueMetrics.totalRev > 0 ? ((netProfit / revenueMetrics.totalRev) * 100).toFixed(1) : '0.0';
 
-  // 6-Month Combo Bar + Line Chart Data
+  // 6-Month Combo Bar + Line Chart Data (Includes Synced Invoices & Installments + Machine Revenue)
   const chartData: MonthlyChartPoint[] = useMemo(() => {
     const win = getSixMonthWindow(activeBaseMonth);
     return win.map(({ ym, label }) => {
       let received = 0;
+      let receivedLKR = 0;
+      let receivedUSD = 0;
       let pending = 0;
+      let pendingLKR = 0;
+      let pendingUSD = 0;
+
       revenueLogs
         .filter((r) => r.date && r.date.startsWith(ym))
         .forEach((r) => {
-          const amt = calcRevenueLKR(r);
-          if (r.paymentStatus === 'Received') received += amt;
-          else pending += amt;
+          const styleObj = availableStyles.find((s) => s.code === r.styleCode) || {
+            price: 0,
+            currency: 'LKR',
+          };
+          const cur = normalizeCurrency(styleObj.currency);
+          const nativeAmt = Number(r.qty) * Number(styleObj.price);
+          const amt = nativeAmt * getExchangeRate(cur);
+          if (r.paymentStatus === 'Received') {
+            received += amt;
+            if (cur === 'USD') receivedUSD += nativeAmt;
+            else receivedLKR += cur === 'LKR' ? nativeAmt : amt;
+          } else {
+            pending += amt;
+            if (cur === 'USD') pendingUSD += nativeAmt;
+            else pendingLKR += cur === 'LKR' ? nativeAmt : amt;
+          }
         });
+
+      billingInvoices.forEach((inv) => {
+        if (inv.status === 'VOID') return;
+        const cur = normalizeCurrency(inv.currency || inv.lineItems[0]?.currency);
+        const fx = getExchangeRate(cur);
+
+        if (inv.paymentHistory && inv.paymentHistory.length > 0) {
+          inv.paymentHistory.forEach((pmt) => {
+            if (pmt.voided) return;
+            const pDate = pmt.date || inv.invoiceDate || '';
+            if (pDate.startsWith(ym)) {
+              const pNative = Number(pmt.amount) || 0;
+              const pFx =
+                cur !== 'LKR' && pmt.exchangeRateLkr && pmt.exchangeRateLkr > 0
+                  ? pmt.exchangeRateLkr
+                  : fx;
+              received += pNative * pFx;
+              if (cur === 'USD') receivedUSD += pNative;
+              else receivedLKR += cur === 'LKR' ? pNative : pNative * pFx;
+            }
+          });
+        } else if (Number(inv.amountPaid) > 0 && (inv.invoiceDate || '').startsWith(ym)) {
+          const paidNative = Number(inv.amountPaid) || 0;
+          received += paidNative * fx;
+          if (cur === 'USD') receivedUSD += paidNative;
+          else receivedLKR += cur === 'LKR' ? paidNative : paidNative * fx;
+        }
+
+        if (Number(inv.balanceDue) > 0 && (inv.invoiceDate || '').startsWith(ym)) {
+          const balNative = Number(inv.balanceDue) || 0;
+          pending += balNative * fx;
+          if (cur === 'USD') pendingUSD += balNative;
+          else pendingLKR += cur === 'LKR' ? balNative : balNative * fx;
+        }
+      });
 
       const salaries = combinedSalaryLogs
         .filter((s) => s.month === ym)
@@ -522,7 +802,11 @@ export function FinancialManagement({
         ym,
         label,
         received: Math.round(received),
+        receivedLKR: Math.round(receivedLKR * 100) / 100,
+        receivedUSD: Math.round(receivedUSD * 100) / 100,
         pending: Math.round(pending),
+        pendingLKR: Math.round(pendingLKR * 100) / 100,
+        pendingUSD: Math.round(pendingUSD * 100) / 100,
         expectedRevenue: Math.round(expectedRevenue),
         salaries: Math.round(salaries),
         cogsOpex: Math.round(mCogsOpex),
@@ -530,7 +814,18 @@ export function FinancialManagement({
       };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeBaseMonth, revenueLogs, combinedSalaryLogs, cogsLogs, opexLogs, rateUSD, rateEUR, rateGBP]);
+  }, [
+    activeBaseMonth,
+    revenueLogs,
+    billingInvoices,
+    combinedSalaryLogs,
+    cogsLogs,
+    opexLogs,
+    rateUSD,
+    rateEUR,
+    rateGBP,
+    availableStyles,
+  ]);
 
   // --- CRUD Handlers ---
   const handleAddRevenue = async (e: React.FormEvent) => {
@@ -765,10 +1060,8 @@ export function FinancialManagement({
 
   const subTabs: Array<{ id: FinanceSubTab; label: string; icon: React.ElementType }> = [
     { id: 'dashboard', label: 'P&L Dashboard', icon: TrendingUp },
-    { id: 'revenue', label: 'Machine Revenue', icon: Factory },
+    { id: 'revenue', label: 'Invoice & Revenue', icon: Factory },
     { id: 'salary', label: 'Staff Salaries', icon: Users },
-    { id: 'cogs', label: 'Material Cost (COGS)', icon: Boxes },
-    { id: 'expense', label: 'OPEX & Bills', icon: Receipt },
   ];
 
   return (
@@ -863,6 +1156,19 @@ export function FinancialManagement({
                 className="bg-white text-slate-900 rounded-xl px-2.5 py-1.5 text-xs font-bold outline-none cursor-pointer"
               />
             )}
+            <div className="w-px h-5 bg-white/20" />
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-200 px-1">
+              <span>1 USD =</span>
+              <input
+                type="number"
+                step="0.5"
+                aria-label="USD to LKR Exchange Rate"
+                value={rateUSD}
+                onChange={(e) => setRateUSD(parseFloat(e.target.value) || 0)}
+                className="w-16 bg-white/95 text-slate-900 rounded-lg px-2 py-1 text-xs font-black outline-none text-right"
+              />
+              <span>LKR</span>
+            </label>
           </div>
         </div>
 
@@ -897,7 +1203,7 @@ export function FinancialManagement({
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
             <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs border-l-4 border-l-emerald-500 flex flex-col justify-between">
               <div>
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex items-center justify-between mb-2">
                   <span className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
                     Received Income
                   </span>
@@ -905,12 +1211,61 @@ export function FinancialManagement({
                     Collected
                   </span>
                 </div>
-                <p className="text-xl font-black text-emerald-700 tabular-nums">
-                  {formatLKR(revenueMetrics.receivedRev)}
-                </p>
+                <div className="space-y-1.5 tabular-nums">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-extrabold">
+                      LKR
+                    </span>
+                    <span className="text-base font-black text-emerald-700">
+                      {revenueMetrics.receivedByCur.LKR.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-extrabold">
+                      USD
+                    </span>
+                    <span className="text-base font-black text-emerald-700">
+                      {revenueMetrics.receivedByCur.USD.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                  {revenueMetrics.receivedByCur.EUR > 0 && (
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-extrabold">
+                        EUR
+                      </span>
+                      <span className="text-sm font-black text-emerald-700">
+                        {revenueMetrics.receivedByCur.EUR.toLocaleString(undefined, {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </span>
+                    </div>
+                  )}
+                  {revenueMetrics.receivedByCur.GBP > 0 && (
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-extrabold">
+                        GBP
+                      </span>
+                      <span className="text-sm font-black text-emerald-700">
+                        {revenueMetrics.receivedByCur.GBP.toLocaleString(undefined, {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
               <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
-                <p className="text-[11px] text-slate-400 font-semibold">Paid machine revenue</p>
+                <p className="text-[10px] text-slate-400 font-semibold">
+                  P&amp;L Equiv: {formatCompactLKR(revenueMetrics.receivedRev)}
+                </p>
                 <button
                   type="button"
                   onClick={() => setActiveSubTab('revenue')}
@@ -923,7 +1278,7 @@ export function FinancialManagement({
 
             <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs border-l-4 border-l-blue-500 flex flex-col justify-between">
               <div>
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex items-center justify-between mb-2">
                   <span className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
                     Pending Income
                   </span>
@@ -931,16 +1286,60 @@ export function FinancialManagement({
                     Receivable
                   </span>
                 </div>
-                <p className="text-xl font-black text-blue-700 tabular-nums">
-                  {formatLKR(revenueMetrics.pendingRev)}
-                </p>
+                <div className="space-y-1.5 tabular-nums">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-extrabold">
+                      LKR
+                    </span>
+                    <span className="text-base font-black text-blue-700">
+                      {revenueMetrics.pendingByCur.LKR.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-extrabold">
+                      USD
+                    </span>
+                    <span className="text-base font-black text-blue-700">
+                      {revenueMetrics.pendingByCur.USD.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                  {revenueMetrics.pendingByCur.EUR > 0 && (
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-extrabold">
+                        EUR
+                      </span>
+                      <span className="text-sm font-black text-blue-700">
+                        {revenueMetrics.pendingByCur.EUR.toLocaleString(undefined, {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </span>
+                    </div>
+                  )}
+                  {revenueMetrics.pendingByCur.GBP > 0 && (
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-extrabold">
+                        GBP
+                      </span>
+                      <span className="text-sm font-black text-blue-700">
+                        {revenueMetrics.pendingByCur.GBP.toLocaleString(undefined, {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
               <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
-                <p className="text-[11px] text-blue-600 font-semibold">
-                  Expected:{' '}
-                  <span className="font-extrabold text-slate-800">
-                    {formatCompactLKR(revenueMetrics.totalRev)}
-                  </span>
+                <p className="text-[10px] text-slate-500 font-semibold">
+                  P&amp;L Equiv: {formatCompactLKR(revenueMetrics.pendingRev)}
                 </p>
                 <button
                   type="button"
@@ -995,20 +1394,26 @@ export function FinancialManagement({
                 </p>
               </div>
               <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setActiveSubTab('cogs')}
-                  className="inline-flex items-center gap-1 text-[11px] font-extrabold text-amber-700 hover:text-amber-900 cursor-pointer"
-                >
-                  View COGS <ArrowUpRight className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveSubTab('expense')}
-                  className="inline-flex items-center gap-1 text-[11px] font-extrabold text-amber-700 hover:text-amber-900 cursor-pointer"
-                >
-                  View OPEX <ArrowUpRight className="w-3 h-3" />
-                </button>
+                {onOpenExpensesTab ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onOpenExpensesTab('cogs')}
+                      className="inline-flex items-center gap-1 text-[11px] font-extrabold text-amber-700 hover:text-amber-900 cursor-pointer"
+                    >
+                      View COGS <ArrowUpRight className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenExpensesTab('expense')}
+                      className="inline-flex items-center gap-1 text-[11px] font-extrabold text-amber-700 hover:text-amber-900 cursor-pointer"
+                    >
+                      View OPEX <ArrowUpRight className="w-3 h-3" />
+                    </button>
+                  </>
+                ) : (
+                  <p className="text-[11px] text-amber-700 font-semibold">Synced from Factory Expenses</p>
+                )}
               </div>
             </div>
 
@@ -1048,15 +1453,29 @@ export function FinancialManagement({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800 flex items-center gap-1.5">
+                <div className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800 flex items-center gap-1.5 tabular-nums">
                   <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                  Received: <span className="font-black">{formatCompactLKR(revenueMetrics.receivedRev)}</span>
+                  Received:{' '}
+                  <span className="font-black">
+                    LKR {revenueMetrics.receivedByCur.LKR.toLocaleString()} • USD{' '}
+                    {revenueMetrics.receivedByCur.USD.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
                 </div>
-                <div className="px-3 py-1.5 rounded-xl bg-blue-50 border border-blue-200 text-[11px] font-bold text-blue-800 flex items-center gap-1.5">
+                <div className="px-3 py-1.5 rounded-xl bg-blue-50 border border-blue-200 text-[11px] font-bold text-blue-800 flex items-center gap-1.5 tabular-nums">
                   <span className="w-2 h-2 rounded-full bg-blue-500" />
-                  Pending: <span className="font-black">{formatCompactLKR(revenueMetrics.pendingRev)}</span>
+                  Pending:{' '}
+                  <span className="font-black">
+                    LKR {revenueMetrics.pendingByCur.LKR.toLocaleString()} • USD{' '}
+                    {revenueMetrics.pendingByCur.USD.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
                 </div>
-                <div className="px-3 py-1.5 rounded-xl bg-violet-50 border border-violet-200 text-[11px] font-bold text-violet-800 flex items-center gap-1.5">
+                <div className="px-3 py-1.5 rounded-xl bg-violet-50 border border-violet-200 text-[11px] font-bold text-violet-800 flex items-center gap-1.5 tabular-nums">
                   <span className="w-2 h-2 rounded-full bg-violet-600" />
                   Net Profit: <span className="font-black">{formatCompactLKR(netProfit)}</span>
                 </div>
@@ -1133,7 +1552,7 @@ export function FinancialManagement({
                     <tr>
                       <th className="p-3">Style Code</th>
                       <th className="p-3 text-center">Volume (Pcs)</th>
-                      <th className="p-3 text-right">Gross Income (LKR)</th>
+                      <th className="p-3 text-right">Gross Income (By Currency)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -1142,6 +1561,9 @@ export function FinancialManagement({
                         .sort((a, b) => b[1].rev - a[1].rev)
                         .map(([code, data]) => {
                           const styleInfo = availableStyles.find((s) => s.code === code);
+                          const curEntries = (['LKR', 'USD', 'EUR', 'GBP'] as const).filter(
+                            (c) => data.byCur[c] > 0
+                          );
                           return (
                             <tr key={code} className="hover:bg-slate-50">
                               <td className="p-3">
@@ -1154,7 +1576,15 @@ export function FinancialManagement({
                                 {data.qty.toLocaleString()}
                               </td>
                               <td className="p-3 font-black text-emerald-700 text-right tabular-nums">
-                                {data.rev.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                                {curEntries.length > 0 ? (
+                                  <div className="space-y-0.5">
+                                    {curEntries.map((cur) => (
+                                      <div key={cur}>{formatMoney(data.byCur[cur], cur)}</div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  formatLKR(data.rev)
+                                )}
                               </td>
                             </tr>
                           );
@@ -1225,18 +1655,30 @@ export function FinancialManagement({
               <p className="text-[10px] text-slate-400 mt-1">Received + Pending</p>
             </div>
             <div className="bg-emerald-50 border border-emerald-200 p-5 rounded-2xl">
-              <p className="text-[10px] font-bold text-emerald-700 uppercase mb-1">Received Income</p>
-              <p className="text-xl font-black text-emerald-900 tabular-nums">
-                {formatLKR(revenueMetrics.receivedRev)}
-              </p>
-              <p className="text-[10px] text-emerald-600 mt-1 font-semibold">Collected Payments</p>
+              <p className="text-[10px] font-bold text-emerald-700 uppercase mb-1.5">Received Income</p>
+              <div className="space-y-1 text-sm font-black text-emerald-900 tabular-nums">
+                <div className="flex justify-between">
+                  <span className="text-[11px] font-extrabold text-emerald-700">LKR</span>
+                  <span>{revenueMetrics.receivedByCur.LKR.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[11px] font-extrabold text-blue-700">USD</span>
+                  <span>{revenueMetrics.receivedByCur.USD.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                </div>
+              </div>
             </div>
             <div className="bg-blue-50 border border-blue-200 p-5 rounded-2xl">
-              <p className="text-[10px] font-bold text-blue-700 uppercase mb-1">Pending (Receivable)</p>
-              <p className="text-xl font-black text-blue-900 tabular-nums">
-                {formatLKR(revenueMetrics.pendingRev)}
-              </p>
-              <p className="text-[10px] text-blue-600 mt-1 font-semibold">Enna Thiyana Income</p>
+              <p className="text-[10px] font-bold text-blue-700 uppercase mb-1.5">Pending (Receivable)</p>
+              <div className="space-y-1 text-sm font-black text-blue-900 tabular-nums">
+                <div className="flex justify-between">
+                  <span className="text-[11px] font-extrabold text-slate-600">LKR</span>
+                  <span>{revenueMetrics.pendingByCur.LKR.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[11px] font-extrabold text-blue-700">USD</span>
+                  <span>{revenueMetrics.pendingByCur.USD.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                </div>
+              </div>
             </div>
             <div className="bg-white border border-slate-200 p-5 rounded-2xl">
               <p className="text-[10px] font-bold text-slate-500 uppercase mb-1">Total Period Pieces</p>
@@ -1251,6 +1693,98 @@ export function FinancialManagement({
               <p className="text-[10px] font-bold text-slate-500 uppercase mb-1">Most Profitable Style</p>
               <p className="text-xl font-black text-[#002d62] truncate">{revenueMetrics.topStyle}</p>
               <p className="text-[10px] text-slate-400 mt-1">Highest gross earner</p>
+            </div>
+          </div>
+
+          {/* SYNCED BILLING INVOICES & CUSTOMER PAYMENTS */}
+          <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200/90">
+            <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
+              <h3 className="font-extrabold text-xs uppercase text-slate-600 flex items-center gap-2">
+                <FileText className="w-4 h-4 text-emerald-600" /> Synced Billing Invoices &amp; Customer Payments ({filteredBillingInvoices.length})
+              </h3>
+              <span className="text-[11px] text-slate-500 font-semibold">
+                Auto-synced from Invoices &amp; Quotations • USD/EUR/GBP converted at live FX rates above
+              </span>
+            </div>
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label="Synced Billing Invoices"
+              className="overflow-x-auto rounded-xl border border-slate-200 max-h-[420px]"
+            >
+              <table className="w-full text-left text-xs whitespace-nowrap">
+                <thead className="bg-slate-50 text-slate-600 uppercase font-bold border-b border-slate-200 sticky top-0 z-10">
+                  <tr>
+                    <th className="p-3">Date</th>
+                    <th className="p-3">Invoice #</th>
+                    <th className="p-3">Customer</th>
+                    <th className="p-3">Style</th>
+                    <th className="p-3 text-right">Invoice Total</th>
+                    <th className="p-3 text-right">Paid (Installments)</th>
+                    <th className="p-3 text-right">Balance Due</th>
+                    <th className="p-3 text-right">LKR Equivalent</th>
+                    <th className="p-3 text-center">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredBillingInvoices.length > 0 ? (
+                    filteredBillingInvoices.map((inv) => {
+                      const cur = normalizeCurrency(inv.currency || inv.lineItems[0]?.currency);
+                      const fx = getExchangeRate(cur);
+                      const pmtCount = inv.paymentHistory?.length || (inv.amountPaid > 0 ? 1 : 0);
+                      const isPaid = inv.status === 'PAID' || (inv.totalAmount > 0 && inv.balanceDue <= 0);
+                      return (
+                        <tr key={inv.id} className="hover:bg-slate-50 transition-colors">
+                          <td className="p-3 text-slate-500 font-mono text-[11px]">{inv.invoiceDate}</td>
+                          <td className="p-3 font-extrabold text-[#1c39bb]">{inv.invoiceNumber}</td>
+                          <td className="p-3 font-bold text-slate-800">{inv.customerName}</td>
+                          <td className="p-3">
+                            <span className="bg-indigo-50 text-indigo-800 font-bold px-2 py-0.5 rounded text-[10px]">
+                              {inv.orderNumber || inv.lineItems[0]?.styleCode || '—'}
+                            </span>
+                          </td>
+                          <td className="p-3 text-right font-bold text-slate-900 tabular-nums">
+                            {formatMoney(inv.totalAmount, cur)}
+                          </td>
+                          <td className="p-3 text-right font-black text-emerald-700 tabular-nums">
+                            {formatMoney(inv.amountPaid, cur)}
+                            {pmtCount > 0 && (
+                              <span className="ml-1 text-[10px] font-bold text-slate-400">
+                                ({pmtCount} {pmtCount === 1 ? 'pmt' : 'pmts'})
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3 text-right font-black text-blue-700 tabular-nums">
+                            {formatMoney(inv.balanceDue, cur)}
+                          </td>
+                          <td className="p-3 text-right font-black text-slate-800 tabular-nums">
+                            {formatLKR(inv.totalAmount * fx)}
+                          </td>
+                          <td className="p-3 text-center">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                                isPaid
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : inv.amountPaid > 0
+                                  ? 'bg-blue-100 text-blue-800'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {isPaid ? 'PAID' : inv.amountPaid > 0 ? 'PARTIAL' : inv.status}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  ) : (
+                    <tr>
+                      <td colSpan={9} className="p-6 text-center text-slate-400">
+                        No billing invoices found for selected period.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
 
@@ -1570,282 +2104,6 @@ export function FinancialManagement({
                     <tr>
                       <td colSpan={6} className="p-8 text-center text-slate-400 font-medium">
                         No salaries calculated in ERP Payroll for <strong>{activeBaseMonth}</strong> yet. Calculate salaries in <strong>Payroll &rarr; Salary Calculator</strong> to see them here automatically.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 4. MATERIAL PURCHASES (COGS) TAB */}
-      {activeSubTab === 'cogs' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200/90 lg:col-span-1 h-fit">
-            <h3 className="font-extrabold mb-4 text-xs uppercase text-slate-600 flex items-center gap-2">
-              <Boxes className="w-4 h-4 text-amber-500" /> Log Material Purchase (COGS)
-            </h3>
-            <form onSubmit={handleAddCogs} className="space-y-4">
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Date *</label>
-                <input
-                  type="date"
-                  value={cogsDate}
-                  onChange={(e) => setCogsDate(e.target.value)}
-                  required
-                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold outline-none focus:border-amber-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Material Category *</label>
-                <select
-                  value={cogsCategory}
-                  onChange={(e) => setCogsCategory(e.target.value)}
-                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold outline-none focus:border-amber-500 cursor-pointer"
-                >
-                  {COGS_CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Supplier / Details *</label>
-                <input
-                  type="text"
-                  value={cogsDesc}
-                  onChange={(e) => setCogsDesc(e.target.value)}
-                  placeholder="e.g. Madeira Thread 50 Cones"
-                  required
-                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold outline-none focus:border-amber-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Total Amount (LKR) *</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={cogsAmount}
-                  onChange={(e) => setCogsAmount(e.target.value)}
-                  required
-                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-amber-700 outline-none focus:border-amber-500"
-                />
-              </div>
-              <button
-                type="submit"
-                className="w-full bg-amber-600 hover:bg-amber-700 text-white font-bold p-2.5 rounded-xl text-xs shadow-sm transition-all cursor-pointer"
-              >
-                Save Material Cost
-              </button>
-            </form>
-          </div>
-
-          <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200/90 lg:col-span-2">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="font-extrabold text-xs uppercase text-slate-600">Direct Material Purchases</h3>
-              <span className="text-xs font-bold text-amber-800 bg-amber-50 px-3 py-1 rounded-full border border-amber-200">
-                Total: {formatLKR(totalCogs)}
-              </span>
-            </div>
-            <div
-              tabIndex={0}
-              role="region"
-              aria-label="Direct Material Purchases"
-              className="overflow-x-auto rounded-xl border border-slate-200 max-h-[500px]"
-            >
-              <table className="w-full text-left text-xs whitespace-nowrap">
-                <thead className="bg-slate-50 text-slate-600 uppercase font-bold border-b border-slate-200 sticky top-0 z-10">
-                  <tr>
-                    <th className="p-3">Date</th>
-                    <th className="p-3">Category</th>
-                    <th className="p-3">Supplier &amp; Details</th>
-                    <th className="p-3 text-right">Amount (LKR)</th>
-                    <th className="p-3 text-center">Del</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredCogs.length > 0 ? (
-                    filteredCogs.map((log) => (
-                      <tr key={log.id} className="hover:bg-slate-50">
-                        <td className="p-3 text-slate-500 font-mono text-[11px]">{log.date}</td>
-                        <td className="p-3">
-                          <span className="bg-amber-50 text-amber-800 font-bold px-2 py-0.5 rounded text-[10px]">
-                            {log.category}
-                          </span>
-                        </td>
-                        <td className="p-3 font-semibold text-slate-700">{log.desc}</td>
-                        <td className="p-3 font-bold text-amber-700 text-right tabular-nums">
-                          {formatLKR(log.amount)}
-                        </td>
-                        <td className="p-3 text-center">
-                          <button
-                            type="button"
-                            aria-label="Delete material cost"
-                            onClick={() => handleDeleteCogs(log)}
-                            className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  ) : (
-                    <tr>
-                      <td colSpan={5} className="p-6 text-center text-slate-400">
-                        No materials purchased for selected period.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 5. OPEX & BILLS LEDGER TAB */}
-      {activeSubTab === 'expense' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200/90 lg:col-span-1 h-fit">
-            <h3 className="font-extrabold mb-4 text-xs uppercase text-slate-600 flex items-center gap-2">
-              <Receipt className="w-4 h-4 text-rose-500" /> Log General Expense
-            </h3>
-            <form onSubmit={handleAddOpex} className="space-y-4">
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Date *</label>
-                <input
-                  type="date"
-                  value={opexDate}
-                  onChange={(e) => setOpexDate(e.target.value)}
-                  required
-                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold outline-none focus:border-rose-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Account Category *</label>
-                <select
-                  value={opexCategory}
-                  onChange={(e) => setOpexCategory(e.target.value)}
-                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold outline-none focus:border-rose-500 cursor-pointer"
-                >
-                  {OPEX_CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                  Description / Vendor *
-                </label>
-                <input
-                  type="text"
-                  value={opexDesc}
-                  onChange={(e) => setOpexDesc(e.target.value)}
-                  placeholder="e.g. Keells Groceries"
-                  required
-                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold outline-none focus:border-rose-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Total Amount (LKR) *</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={opexAmount}
-                  onChange={(e) => setOpexAmount(e.target.value)}
-                  required
-                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-rose-700 outline-none focus:border-rose-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                  Attach Physical Bill/Receipt (Optional)
-                </label>
-                <input
-                  ref={opexFileRef}
-                  type="file"
-                  accept="image/*"
-                  onChange={handleOpexFileChange}
-                  className="w-full text-[10px] text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-[10px] file:font-bold file:bg-slate-200 file:text-slate-700 hover:file:bg-slate-300 cursor-pointer"
-                />
-              </div>
-              <button
-                type="submit"
-                className="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold p-2.5 rounded-xl text-xs shadow-sm transition-all cursor-pointer"
-              >
-                Save Expense Record
-              </button>
-            </form>
-          </div>
-
-          <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200/90 lg:col-span-2">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="font-extrabold text-xs uppercase text-slate-600">OPEX &amp; Bills Ledger</h3>
-              <span className="text-xs font-bold text-rose-700 bg-rose-50 px-3 py-1 rounded-full border border-rose-200">
-                Total: {formatLKR(opexMetrics.totalOpex)}
-              </span>
-            </div>
-            <div
-              tabIndex={0}
-              role="region"
-              aria-label="OPEX and Bills Ledger"
-              className="overflow-x-auto rounded-xl border border-slate-200 max-h-[500px]"
-            >
-              <table className="w-full text-left text-xs whitespace-nowrap">
-                <thead className="bg-slate-50 text-slate-600 uppercase font-bold border-b border-slate-200 sticky top-0 z-10">
-                  <tr>
-                    <th className="p-3">Date</th>
-                    <th className="p-3">Category</th>
-                    <th className="p-3">Description</th>
-                    <th className="p-3 text-right">Amount (LKR)</th>
-                    <th className="p-3 text-center">Attachment</th>
-                    <th className="p-3 text-center">Del</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredOpex.length > 0 ? (
-                    filteredOpex.map((log) => (
-                      <tr key={log.id} className="hover:bg-slate-50">
-                        <td className="p-3 text-slate-500 font-mono text-[11px]">{log.date}</td>
-                        <td className="p-3 font-semibold text-slate-700">{log.category}</td>
-                        <td className="p-3 text-slate-600">{log.desc}</td>
-                        <td className="p-3 font-bold text-rose-700 text-right tabular-nums">
-                          {formatLKR(log.amount)}
-                        </td>
-                        <td className="p-3 text-center">
-                          {log.billBase64 ? (
-                            <button
-                              type="button"
-                              onClick={() => setReceiptModalSrc(log.billBase64)}
-                              className="inline-flex items-center gap-1 text-[10px] bg-slate-100 border border-slate-300 text-slate-700 px-2.5 py-1 rounded-lg font-bold hover:bg-slate-200 cursor-pointer"
-                            >
-                              <ImageIcon className="w-3 h-3 text-[#1c39bb]" /> View
-                            </button>
-                          ) : (
-                            <span className="text-[10px] text-slate-300 italic">No File</span>
-                          )}
-                        </td>
-                        <td className="p-3 text-center">
-                          <button
-                            type="button"
-                            aria-label="Delete expense record"
-                            onClick={() => handleDeleteOpex(log)}
-                            className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  ) : (
-                    <tr>
-                      <td colSpan={6} className="p-6 text-center text-slate-400">
-                        No expenses logged for selected period.
                       </td>
                     </tr>
                   )}

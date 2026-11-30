@@ -3,6 +3,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { EmployeeEntity } from '@/modules/payroll/domain/entities';
 import { MachineEntity, StyleMasterEntity } from '@/actions/production';
+import { createFinanceCogsAction } from '@/actions/finance';
+import { fetchNeedleCloudAction, saveNeedleCloudAction } from '@/actions/operations-cloud';
 import type { UserRole } from '@/db/schema/users';
 import {
   Boxes,
@@ -335,6 +337,9 @@ export function NeedleManagement({
   const [restockNeedleId, setRestockNeedleId] = useState<number>(0);
   const [restockQty, setRestockQty] = useState(0);
   const [restockCustomLowQty, setRestockCustomLowQty] = useState<string>('');
+  const [restockCostLkr, setRestockCostLkr] = useState<string>('');
+  const [restockSupplierNote, setRestockSupplierNote] = useState<string>('');
+  const [needleCloudSynced, setNeedleCloudSynced] = useState(false);
 
   // CLN Form fields (100% matching official CLN-01 form)
   const [savedClnDocs, setSavedClnDocs] = useState<ClnSavedDoc[]>(() => {
@@ -378,28 +383,53 @@ export function NeedleManagement({
   const [clnRevDate, setClnRevDate] = useState('');
 
   useEffect(() => {
+    let active = true;
+    fetchNeedleCloudAction()
+      .then((res) => {
+        if (!active || !res.success || !res.cloudReady || !res.data) return;
+        const cTypes = (res.data.types || []) as NeedleTypeItem[];
+        const cLogs = (res.data.logs || []) as NeedleRecordLog[];
+        const cCln = (res.data.clnDocs || []) as ClnSavedDoc[];
+        const cAdj = (res.data.adjustments || []) as NeedleStockAdjustmentLog[];
+
+        const mergeArr = <T extends { id: number }>(cloudArr: T[], locArr: T[]): T[] => {
+          const map = new Map<number, T>();
+          cloudArr.forEach((x) => map.set(x.id, x));
+          locArr.forEach((x) => {
+            if (!map.has(x.id)) map.set(x.id, x);
+          });
+          return Array.from(map.values());
+        };
+
+        setNeedleTypes((prev) => mergeArr(cTypes, prev));
+        setRecordLogs((prev) => mergeArr(cLogs, prev).sort((a, b) => b.id - a.id));
+        setSavedClnDocs((prev) => mergeArr(cCln, prev).sort((a, b) => b.id - a.id));
+        setAdminAdjustments((prev) => mergeArr(cAdj, prev).sort((a, b) => b.id - a.id));
+        setNeedleCloudSynced(true);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     try {
       localStorage.setItem(STORAGE_TYPES_KEY, JSON.stringify(needleTypes));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [needleTypes]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(STORAGE_LOGS_KEY, JSON.stringify(recordLogs));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [recordLogs]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(STORAGE_CLN_DOCS_KEY, JSON.stringify(savedClnDocs));
     } catch {
       // Ignore storage errors
     }
-  }, [savedClnDocs]);
+    if (needleCloudSynced) {
+      saveNeedleCloudAction({
+        types: needleTypes,
+        logs: recordLogs,
+        clnDocs: savedClnDocs,
+        adjustments: adminAdjustments,
+      }).catch(() => {});
+    }
+  }, [needleTypes, recordLogs, savedClnDocs, adminAdjustments, needleCloudSynced]);
 
   const lowStockItems = useMemo(
     () => needleTypes.filter((n) => n.stock <= getLowStockThreshold(n)),
@@ -965,9 +995,44 @@ export function NeedleManagement({
           : n
       )
     );
+
+    const parsedCost = Math.round((parseFloat(restockCostLkr) || 0) * 100) / 100;
+    if (parsedCost > 0) {
+      const cogsDesc = `Needle Restock: ${target.system} (${target.size}) +${qty} Pcs${
+        restockSupplierNote.trim() ? ` — ${restockSupplierNote.trim()}` : ''
+      }`;
+      createFinanceCogsAction({
+        date: todayStr,
+        category: 'Bobbins & Needles',
+        desc: cogsDesc,
+        amount: parsedCost,
+      })
+        .then((res) => {
+          try {
+            const raw = window.localStorage.getItem('dinusha_cogs_logs_v3');
+            const arr = raw ? JSON.parse(raw) : [];
+            const entry = res.data || {
+              id: `cogs-ndl-${Date.now()}`,
+              date: todayStr,
+              category: 'Bobbins & Needles',
+              desc: cogsDesc,
+              amount: parsedCost,
+            };
+            window.localStorage.setItem('dinusha_cogs_logs_v3', JSON.stringify([entry, ...arr]));
+          } catch {
+            // ignore
+          }
+        })
+        .catch(() => {});
+    }
+
     setRestockQty(0);
+    setRestockCostLkr('');
+    setRestockSupplierNote('');
     showSuccess(
-      `Restocked +${qty.toLocaleString()} Pcs to ${target.system} (${target.size}) — New Stock: ${updatedStock.toLocaleString()} Pcs (Alert ≤ ${nextLowThreshold.toLocaleString()}).`
+      `Restocked +${qty.toLocaleString()} Pcs to ${target.system} (${target.size}) — New Stock: ${updatedStock.toLocaleString()} Pcs.${
+        parsedCost > 0 ? ` Auto-logged LKR ${parsedCost.toLocaleString()} to Factory Expenses (COGS)!` : ''
+      }`
     );
     setSubTab('inventory');
   };
@@ -3666,6 +3731,40 @@ export function NeedleManagement({
                       />
                     </div>
                   )}
+
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 space-y-2.5">
+                    <div className="text-[11px] font-extrabold text-amber-900">
+                      Purchase Cost Auto-Sync to Factory Expenses (Optional)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-700 mb-1">
+                          Total Cost (LKR)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          placeholder="e.g. 6500.00"
+                          value={restockCostLkr}
+                          onChange={(e) => setRestockCostLkr(e.target.value)}
+                          className="w-full bg-white border border-amber-300 rounded-xl p-2 text-xs font-mono font-bold text-amber-900 outline-none focus:border-amber-600"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-700 mb-1">
+                          Supplier / Bill #
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Groz-Beckert Supplier"
+                          value={restockSupplierNote}
+                          onChange={(e) => setRestockSupplierNote(e.target.value)}
+                          className="w-full bg-white border border-slate-300 rounded-xl p-2 text-xs font-semibold outline-none focus:border-amber-600"
+                        />
+                      </div>
+                    </div>
+                  </div>
 
                   {/* Live Before -> After Stock Confirmation Box */}
                   {selectedRestockNeedle && (

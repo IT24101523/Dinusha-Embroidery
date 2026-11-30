@@ -1,10 +1,15 @@
 'use client';
 
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { EmployeeEntity } from '@/modules/payroll/domain/entities';
 import { ProductionBundle } from '@/actions/production';
 import { QualityBundle } from '@/actions/quality';
+import { fetchBillingBundleAction, type BillingInvoice } from '@/actions/billing';
+import { fetchInventoryCloudAction, fetchNeedleCloudAction } from '@/actions/operations-cloud';
+import { fetchApprovalRequestsAction } from '@/actions/admin-users';
+import type { ErpModuleId } from '@/lib/rbac';
 import {
+  AlertTriangle,
   Users,
   Cpu,
   ArrowRight,
@@ -12,6 +17,10 @@ import {
   Printer,
   Table2,
   Layers,
+  Boxes,
+  Pin,
+  FileWarning,
+  ShieldAlert,
 } from 'lucide-react';
 
 export type DashboardTargetTab =
@@ -21,6 +30,7 @@ export type DashboardTargetTab =
   | 'salarySheet'
   | 'needle'
   | 'inventory'
+  | 'expenses'
   | 'production'
   | 'quality'
   | 'quotations'
@@ -31,6 +41,7 @@ interface FactoryDashboardProps {
   employees: EmployeeEntity[];
   productionBundle: ProductionBundle;
   qualityBundle?: QualityBundle;
+  allowedModules?: ErpModuleId[];
   onNavigate: (tab: DashboardTargetTab) => void;
 }
 
@@ -38,9 +49,103 @@ export function FactoryDashboard({
   employees,
   productionBundle,
   qualityBundle,
+  allowedModules = [],
   onNavigate,
 }: FactoryDashboardProps) {
   const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  const allowedSet = useMemo(() => new Set(allowedModules), [allowedModules]);
+
+  const [overdueInvoiceCount, setOverdueInvoiceCount] = useState(0);
+  const [lowNeedleCount, setLowNeedleCount] = useState(0);
+  const [lowMaterialCount, setLowMaterialCount] = useState(0);
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const todayMs = new Date(`${todayStr}T00:00:00`).getTime();
+
+    if (allowedSet.has('quotations') || allowedSet.has('finance')) {
+      fetchBillingBundleAction()
+        .then((res) => {
+          if (!active) return;
+          let invs: BillingInvoice[] = res.data?.invoices || [];
+          if (invs.length === 0 && typeof window !== 'undefined') {
+            try {
+              invs = JSON.parse(
+                window.localStorage.getItem('dinusha_billing_invoices_v3') || '[]'
+              ) as BillingInvoice[];
+            } catch {
+              invs = [];
+            }
+          }
+          const overdue = invs.filter((inv) => {
+            if (inv.status === 'VOID' || (Number(inv.balanceDue) || 0) <= 0 || !inv.dueDate) {
+              return false;
+            }
+            return new Date(`${inv.dueDate}T00:00:00`).getTime() < todayMs;
+          }).length;
+          setOverdueInvoiceCount(overdue);
+        })
+        .catch(() => {});
+    }
+
+    if (allowedSet.has('needle')) {
+      fetchNeedleCloudAction()
+        .then((res) => {
+          if (!active) return;
+          let types = (res.data?.types || []) as Array<{ stock: number; lowStockQty?: number }>;
+          if (types.length === 0 && typeof window !== 'undefined') {
+            try {
+              types = JSON.parse(
+                window.localStorage.getItem('dinusha_needle_types_v2') || '[]'
+              );
+            } catch {
+              types = [];
+            }
+          }
+          const low = types.filter((n) => n.stock <= (n.lowStockQty ?? 200)).length;
+          setLowNeedleCount(low);
+        })
+        .catch(() => {});
+    }
+
+    if (allowedSet.has('inventory')) {
+      fetchInventoryCloudAction()
+        .then((res) => {
+          if (!active) return;
+          let items = (res.data?.items || []) as Array<{
+            stock: number;
+            lowStockThreshold: number;
+          }>;
+          if (items.length === 0 && typeof window !== 'undefined') {
+            try {
+              items = JSON.parse(
+                window.localStorage.getItem('dinusha_normal_inventory_items_v1') || '[]'
+              );
+            } catch {
+              items = [];
+            }
+          }
+          const low = items.filter((i) => i.stock <= i.lowStockThreshold).length;
+          setLowMaterialCount(low);
+        })
+        .catch(() => {});
+    }
+
+    if (allowedSet.has('adminUsers')) {
+      fetchApprovalRequestsAction()
+        .then((res) => {
+          if (!active) return;
+          const pending = (res.requests || []).filter((r) => r.status === 'PENDING').length;
+          setPendingApprovalsCount(pending);
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [allowedSet, todayStr]);
 
   const stats = useMemo(() => {
     const totalStaff = employees.length;
@@ -157,6 +262,66 @@ export function FactoryDashboard({
 
   return (
     <div className="space-y-5">
+      {/* Executive Action Alerts Strip (Role-Filtered) */}
+      {(overdueInvoiceCount > 0 ||
+        lowNeedleCount > 0 ||
+        lowMaterialCount > 0 ||
+        pendingApprovalsCount > 0) && (
+        <div className="bg-white rounded-2xl border border-amber-200/90 shadow-xs px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-amber-800">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>Action Alerts</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {overdueInvoiceCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate('quotations')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-xs font-extrabold transition cursor-pointer"
+              >
+                <FileWarning className="w-3.5 h-3.5 text-rose-600" />
+                {overdueInvoiceCount} Overdue {overdueInvoiceCount === 1 ? 'Invoice' : 'Invoices'}
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
+            {lowNeedleCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate('needle')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-extrabold transition cursor-pointer"
+              >
+                <Pin className="w-3.5 h-3.5 text-amber-600" />
+                {lowNeedleCount} Low Needle {lowNeedleCount === 1 ? 'Type' : 'Types'}
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
+            {lowMaterialCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate('inventory')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-50 hover:bg-orange-100 text-orange-900 border border-orange-200 text-xs font-extrabold transition cursor-pointer"
+              >
+                <Boxes className="w-3.5 h-3.5 text-orange-600" />
+                {lowMaterialCount} Low Material {lowMaterialCount === 1 ? 'Stock' : 'Stocks'}
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
+            {pendingApprovalsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate('adminUsers')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 text-xs font-extrabold transition cursor-pointer"
+              >
+                <ShieldAlert className="w-3.5 h-3.5 text-indigo-600" />
+                {pendingApprovalsCount} Pending Admin{' '}
+                {pendingApprovalsCount === 1 ? 'Approval' : 'Approvals'}
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Main Content Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
         {/* Left 2 Cols: Live Production Plan & Machine Floor Summary */}

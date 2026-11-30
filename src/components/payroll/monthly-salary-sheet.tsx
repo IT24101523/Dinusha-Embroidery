@@ -9,6 +9,7 @@ import {
 import { fetchMonthlyRecordsAction, updateSalaryPaymentStatusAction } from '@/actions/payroll';
 import { exportToExcel } from '@/modules/payroll/domain/epf-etf-utils';
 import { AdminUnlockModal } from './admin-unlock-modal';
+import { PayrollMonthSelect, useSharedPayrollMonth } from './payroll-month-select';
 import {
   Printer,
   Calendar,
@@ -26,7 +27,7 @@ interface MonthlySalarySheetProps {
 }
 
 export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
-  const [month, setMonth] = useState<string>('October 2026');
+  const [month, setMonth] = useSharedPayrollMonth();
   const [staffFilter, setStaffFilter] = useState<'ALL' | 'EPF' | 'NON_EPF'>('ALL');
   const [savedRecords, setSavedRecords] = useState<Record<string, PayrollCalculationBreakdown>>({});
   const [loading, setLoading] = useState<boolean>(false);
@@ -233,7 +234,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-lg font-extrabold tracking-tight text-white">
-                MONTHLY MASTER SALARY SHEET (2026)
+                MONTHLY MASTER SALARY SHEET
               </h1>
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-500/30 text-indigo-100 border border-indigo-400/40">
                 {month}
@@ -247,19 +248,8 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2 bg-white/10 backdrop-blur-sm px-3.5 py-2 rounded-xl border border-white/15 text-xs font-semibold text-white">
               <Calendar className="w-4 h-4 text-indigo-300" />
-              <span className="text-slate-300">Month:</span>
-              <select
-                value={month}
-                onChange={(e) => setMonth(e.target.value)}
-                className="bg-transparent border-none text-white font-bold focus:outline-hidden cursor-pointer"
-              >
-                <option value="October 2026" className="text-slate-900">October 2026</option>
-                <option value="September 2026" className="text-slate-900">September 2026</option>
-                <option value="August 2026" className="text-slate-900">August 2026</option>
-                <option value="July 2026" className="text-slate-900">July 2026</option>
-                <option value="November 2026" className="text-slate-900">November 2026</option>
-                <option value="December 2026" className="text-slate-900">December 2026</option>
-              </select>
+              <span className="text-slate-300">Period:</span>
+              <PayrollMonthSelect value={month} onChange={setMonth} variant="dark" />
             </div>
 
             <div className="flex items-center gap-1 bg-white/10 p-1 rounded-xl border border-white/15 text-[11px] font-bold">

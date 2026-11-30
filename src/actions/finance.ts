@@ -1,6 +1,7 @@
 'use server';
 
 import { supabaseAdmin, formatSupabaseError } from '@/lib/supabase/admin';
+import { readCloudLedger, writeCloudLedger } from '@/lib/supabase/cloud-kv';
 import { checkErpSessionAction } from '@/actions/auth';
 import { recordAuditLog } from '@/lib/audit';
 import { fetchMonthlyRecordsAction } from '@/actions/payroll';
@@ -78,6 +79,132 @@ async function ensureFinanceSession() {
     return { ok: false as const, error: 'You do not have access to Financial Governance' };
   }
   return { ok: true as const, session };
+}
+
+async function ensureExpensesSession() {
+  const session = await checkErpSessionAction();
+  if (!session.authenticated) {
+    return { ok: false as const, error: 'Authentication required' };
+  }
+  if (
+    !session.allowedModules.includes('expenses') &&
+    !session.allowedModules.includes('finance')
+  ) {
+    return { ok: false as const, error: 'You do not have access to Factory Expenses & Bills' };
+  }
+  return { ok: true as const, session };
+}
+
+const FINANCE_CLOUD_KEY = 'finance_ledgers_v1';
+
+interface CloudFinanceStore {
+  revenueLogs: FinanceRevenueLog[];
+  salaryLogs: FinanceSalaryLog[];
+  cogsLogs: FinanceCogsLog[];
+  opexLogs: FinanceOpexLog[];
+  fxRates?: { usd: number; eur: number; gbp: number };
+}
+
+const EMPTY_CLOUD_FINANCE: CloudFinanceStore = {
+  revenueLogs: [],
+  salaryLogs: [],
+  cogsLogs: [],
+  opexLogs: [],
+};
+
+export async function syncLocalFinanceToCloudAction(input: Partial<CloudFinanceStore>): Promise<{
+  success: boolean;
+}> {
+  const session = await checkErpSessionAction();
+  if (!session.authenticated) return { success: false };
+
+  const current = await readCloudLedger<CloudFinanceStore>(FINANCE_CLOUD_KEY, EMPTY_CLOUD_FINANCE);
+  if (!current.cloudReady) return { success: false };
+
+  const mergeById = <T extends { id: string }>(cloudArr: T[], localArr?: T[]): T[] => {
+    const map = new Map<string, T>();
+    cloudArr.forEach((x) => map.set(x.id, x));
+    (localArr || []).forEach((x) => {
+      if (!map.has(x.id)) map.set(x.id, x);
+    });
+    return Array.from(map.values());
+  };
+
+  await writeCloudLedger(FINANCE_CLOUD_KEY, {
+    revenueLogs: mergeById(current.data.revenueLogs || [], input.revenueLogs),
+    salaryLogs: mergeById(current.data.salaryLogs || [], input.salaryLogs),
+    cogsLogs: mergeById(current.data.cogsLogs || [], input.cogsLogs),
+    opexLogs: mergeById(current.data.opexLogs || [], input.opexLogs),
+    fxRates: input.fxRates || current.data.fxRates,
+  });
+
+  return { success: true };
+}
+
+export async function fetchExpensesBundleAction(): Promise<{
+  success: boolean;
+  data?: {
+    cloudReady: boolean;
+    cogsLogs: FinanceCogsLog[];
+    opexLogs: FinanceOpexLog[];
+  };
+  error?: string;
+}> {
+  try {
+    const auth = await ensureExpensesSession();
+    if (!auth.ok) return { success: false, error: auth.error };
+
+    const [cogsRes, opexRes] = await Promise.all([
+      supabaseAdmin.from('finance_cogs_logs').select('*').order('log_date', { ascending: false }),
+      supabaseAdmin.from('finance_opex_logs').select('*').order('log_date', { ascending: false }),
+    ]);
+
+    const firstError = cogsRes.error || opexRes.error;
+    if (firstError) {
+      if (isMissingTableError(firstError)) {
+        const cloud = await readCloudLedger<CloudFinanceStore>(
+          FINANCE_CLOUD_KEY,
+          EMPTY_CLOUD_FINANCE
+        );
+        return {
+          success: true,
+          data: {
+            cloudReady: cloud.cloudReady,
+            cogsLogs: cloud.data.cogsLogs || [],
+            opexLogs: cloud.data.opexLogs || [],
+          },
+        };
+      }
+      return { success: false, error: formatSupabaseError(firstError) };
+    }
+
+    return {
+      success: true,
+      data: {
+        cloudReady: true,
+        cogsLogs: (cogsRes.data || []).map((r) => ({
+          id: String(r.id),
+          date: String(r.log_date),
+          category: String(r.category),
+          desc: String(r.description),
+          amount: Number(r.amount) || 0,
+        })),
+        opexLogs: (opexRes.data || []).map((r) => ({
+          id: String(r.id),
+          date: String(r.log_date),
+          category: String(r.category),
+          desc: String(r.description),
+          amount: Number(r.amount) || 0,
+          billBase64: r.bill_data_url ? String(r.bill_data_url) : null,
+        })),
+      },
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed to load expenses data',
+    };
+  }
 }
 
 function isMissingTableError(err: unknown): boolean {
@@ -166,15 +293,19 @@ export async function fetchFinanceBundleAction(): Promise<{
     const firstError = revRes.error || salRes.error || cogsRes.error || opexRes.error;
     if (firstError) {
       if (isMissingTableError(firstError)) {
+        const cloud = await readCloudLedger<CloudFinanceStore>(
+          FINANCE_CLOUD_KEY,
+          EMPTY_CLOUD_FINANCE
+        );
         return {
           success: true,
           data: {
-            cloudReady: false,
-            revenueLogs: [],
-            salaryLogs: [],
+            cloudReady: cloud.cloudReady,
+            revenueLogs: cloud.data.revenueLogs || [],
+            salaryLogs: cloud.data.salaryLogs || [],
             erpPayrollLogs,
-            cogsLogs: [],
-            opexLogs: [],
+            cogsLogs: cloud.data.cogsLogs || [],
+            opexLogs: cloud.data.opexLogs || [],
           },
         };
       }
@@ -254,7 +385,22 @@ export async function createFinanceRevenueAction(input: {
 
   if (error) {
     if (isMissingTableError(error)) {
-      return { success: true, cloudSaved: false };
+      const created: FinanceRevenueLog = {
+        id: `cloud-rev-${Date.now()}`,
+        date: input.date,
+        machine: input.machine,
+        styleCode: input.styleCode,
+        qty: input.qty,
+        paymentStatus: input.paymentStatus,
+      };
+      const store = await readCloudLedger<CloudFinanceStore>(FINANCE_CLOUD_KEY, EMPTY_CLOUD_FINANCE);
+      if (store.cloudReady) {
+        await writeCloudLedger(FINANCE_CLOUD_KEY, {
+          ...store.data,
+          revenueLogs: [created, ...(store.data.revenueLogs || [])],
+        });
+      }
+      return { success: true, cloudSaved: store.cloudReady, data: created };
     }
     return { success: false, error: formatSupabaseError(error) };
   }
@@ -298,7 +444,18 @@ export async function toggleFinanceRevenueStatusAction(
     .eq('id', id);
 
   if (error) {
-    if (isMissingTableError(error)) return { success: true };
+    if (isMissingTableError(error)) {
+      const store = await readCloudLedger<CloudFinanceStore>(FINANCE_CLOUD_KEY, EMPTY_CLOUD_FINANCE);
+      if (store.cloudReady) {
+        await writeCloudLedger(FINANCE_CLOUD_KEY, {
+          ...store.data,
+          revenueLogs: (store.data.revenueLogs || []).map((r) =>
+            r.id === id ? { ...r, paymentStatus: nextStatus } : r
+          ),
+        });
+      }
+      return { success: true };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 
@@ -321,12 +478,63 @@ export async function deleteFinanceRecordAction(
   table: 'finance_revenue_logs' | 'finance_salary_logs' | 'finance_cogs_logs' | 'finance_opex_logs',
   id: string
 ): Promise<{ success: boolean; error?: string }> {
-  const auth = await ensureFinanceSession();
+  const isExpenseTable = table === 'finance_cogs_logs' || table === 'finance_opex_logs';
+  const auth = isExpenseTable ? await ensureExpensesSession() : await ensureFinanceSession();
   if (!auth.ok) return { success: false, error: auth.error };
+
+  if (id.startsWith('cloud-') || id.startsWith('rev-') || id.startsWith('sal-') || id.startsWith('cogs-') || id.startsWith('opex-')) {
+    const store = await readCloudLedger<CloudFinanceStore>(FINANCE_CLOUD_KEY, EMPTY_CLOUD_FINANCE);
+    if (store.cloudReady) {
+      await writeCloudLedger(FINANCE_CLOUD_KEY, {
+        ...store.data,
+        revenueLogs:
+          table === 'finance_revenue_logs'
+            ? (store.data.revenueLogs || []).filter((x) => x.id !== id)
+            : store.data.revenueLogs || [],
+        salaryLogs:
+          table === 'finance_salary_logs'
+            ? (store.data.salaryLogs || []).filter((x) => x.id !== id)
+            : store.data.salaryLogs || [],
+        cogsLogs:
+          table === 'finance_cogs_logs'
+            ? (store.data.cogsLogs || []).filter((x) => x.id !== id)
+            : store.data.cogsLogs || [],
+        opexLogs:
+          table === 'finance_opex_logs'
+            ? (store.data.opexLogs || []).filter((x) => x.id !== id)
+            : store.data.opexLogs || [],
+      });
+    }
+    return { success: true };
+  }
 
   const { error } = await supabaseAdmin.from(table).delete().eq('id', id);
   if (error) {
-    if (isMissingTableError(error)) return { success: true };
+    if (isMissingTableError(error)) {
+      const store = await readCloudLedger<CloudFinanceStore>(FINANCE_CLOUD_KEY, EMPTY_CLOUD_FINANCE);
+      if (store.cloudReady) {
+        await writeCloudLedger(FINANCE_CLOUD_KEY, {
+          ...store.data,
+          revenueLogs:
+            table === 'finance_revenue_logs'
+              ? (store.data.revenueLogs || []).filter((x) => x.id !== id)
+              : store.data.revenueLogs || [],
+          salaryLogs:
+            table === 'finance_salary_logs'
+              ? (store.data.salaryLogs || []).filter((x) => x.id !== id)
+              : store.data.salaryLogs || [],
+          cogsLogs:
+            table === 'finance_cogs_logs'
+              ? (store.data.cogsLogs || []).filter((x) => x.id !== id)
+              : store.data.cogsLogs || [],
+          opexLogs:
+            table === 'finance_opex_logs'
+              ? (store.data.opexLogs || []).filter((x) => x.id !== id)
+              : store.data.opexLogs || [],
+        });
+      }
+      return { success: true };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 
@@ -431,8 +639,16 @@ export async function createFinanceCogsAction(input: {
   desc: string;
   amount: number;
 }): Promise<{ success: boolean; data?: FinanceCogsLog; cloudSaved?: boolean; error?: string }> {
-  const auth = await ensureFinanceSession();
-  if (!auth.ok) return { success: false, error: auth.error };
+  const session = await checkErpSessionAction();
+  if (!session.authenticated) return { success: false, error: 'Authentication required' };
+  if (
+    !session.allowedModules.includes('expenses') &&
+    !session.allowedModules.includes('finance') &&
+    !session.allowedModules.includes('inventory') &&
+    !session.allowedModules.includes('needle')
+  ) {
+    return { success: false, error: 'Access denied' };
+  }
 
   const { data, error } = await supabaseAdmin
     .from('finance_cogs_logs')
@@ -441,21 +657,37 @@ export async function createFinanceCogsAction(input: {
       category: input.category,
       description: input.desc,
       amount: input.amount,
-      created_by: auth.session.userId,
+      created_by: session.userId,
     })
     .select('*')
     .single();
 
   if (error) {
-    if (isMissingTableError(error)) return { success: true, cloudSaved: false };
+    if (isMissingTableError(error)) {
+      const created: FinanceCogsLog = {
+        id: `cloud-cogs-${Date.now()}`,
+        date: input.date,
+        category: input.category,
+        desc: input.desc,
+        amount: input.amount,
+      };
+      const store = await readCloudLedger<CloudFinanceStore>(FINANCE_CLOUD_KEY, EMPTY_CLOUD_FINANCE);
+      if (store.cloudReady) {
+        await writeCloudLedger(FINANCE_CLOUD_KEY, {
+          ...store.data,
+          cogsLogs: [created, ...(store.data.cogsLogs || [])],
+        });
+      }
+      return { success: true, cloudSaved: store.cloudReady, data: created };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 
   await recordAuditLog({
     actor: {
-      userId: auth.session.userId,
-      email: auth.session.email,
-      role: auth.session.role,
+      userId: session.userId,
+      email: session.email,
+      role: session.role,
     },
     module: 'finance',
     action: 'create_cogs_log',
@@ -483,7 +715,7 @@ export async function createFinanceOpexAction(input: {
   amount: number;
   billBase64: string | null;
 }): Promise<{ success: boolean; data?: FinanceOpexLog; cloudSaved?: boolean; error?: string }> {
-  const auth = await ensureFinanceSession();
+  const auth = await ensureExpensesSession();
   if (!auth.ok) return { success: false, error: auth.error };
 
   const { data, error } = await supabaseAdmin
@@ -500,7 +732,24 @@ export async function createFinanceOpexAction(input: {
     .single();
 
   if (error) {
-    if (isMissingTableError(error)) return { success: true, cloudSaved: false };
+    if (isMissingTableError(error)) {
+      const created: FinanceOpexLog = {
+        id: `cloud-opex-${Date.now()}`,
+        date: input.date,
+        category: input.category,
+        desc: input.desc,
+        amount: input.amount,
+        billBase64: input.billBase64,
+      };
+      const store = await readCloudLedger<CloudFinanceStore>(FINANCE_CLOUD_KEY, EMPTY_CLOUD_FINANCE);
+      if (store.cloudReady) {
+        await writeCloudLedger(FINANCE_CLOUD_KEY, {
+          ...store.data,
+          opexLogs: [created, ...(store.data.opexLogs || [])],
+        });
+      }
+      return { success: true, cloudSaved: store.cloudReady, data: created };
+    }
     return { success: false, error: formatSupabaseError(error) };
   }
 
