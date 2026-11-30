@@ -146,13 +146,15 @@ export function PayrollManager({
     const preventNumberInputScroll = (e: WheelEvent) => {
       const active = document.activeElement;
       if (active instanceof HTMLInputElement && active.type === 'number') {
+        e.preventDefault();
         active.blur();
       } else if (e.target instanceof HTMLInputElement && e.target.type === 'number') {
+        e.preventDefault();
         e.target.blur();
       }
     };
     document.addEventListener('wheel', preventNumberInputScroll, {
-      passive: true,
+      passive: false,
       capture: true,
     });
     return () => {
