@@ -306,6 +306,16 @@ export async function syncLocalBillingToCloudAction(input: CloudBillingStore): P
   };
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function resolveClientUuid(customerId?: string | null): string | null {
+  if (!customerId) return null;
+  const raw = customerId.startsWith('erp-comp-')
+    ? customerId.slice('erp-comp-'.length).trim()
+    : customerId.trim();
+  return UUID_RE.test(raw) ? raw : null;
+}
+
 export async function fetchBillingBundleAction(): Promise<{
   success: boolean;
   data?: BillingBundle;
@@ -315,14 +325,15 @@ export async function fetchBillingBundleAction(): Promise<{
     const auth = await ensureBillingSession();
     if (!auth.ok) return { success: false, error: auth.error };
 
-    const [custRes, itemRes, quoteRes, invRes] = await Promise.all([
-      supabaseAdmin.from('billing_customers').select('*').order('created_at', { ascending: false }),
+    const [custRes, itemRes, quoteRes, invRes, payRes] = await Promise.all([
+      supabaseAdmin.from('clients').select('*').order('created_at', { ascending: false }),
       supabaseAdmin.from('billing_items').select('*').order('name', { ascending: true }),
       supabaseAdmin.from('billing_quotes').select('*').order('quote_date', { ascending: false }),
       supabaseAdmin.from('billing_invoices').select('*').order('invoice_date', { ascending: false }),
+      supabaseAdmin.from('billing_invoice_payments').select('*').order('recorded_at', { ascending: true }),
     ]);
 
-    const firstErr = custRes.error || itemRes.error || quoteRes.error || invRes.error;
+    const firstErr = itemRes.error || quoteRes.error || invRes.error;
     if (firstErr) {
       if (isMissingTableError(firstErr)) {
         const cloud = await readCloudLedger<CloudBillingStore>(
@@ -343,14 +354,44 @@ export async function fetchBillingBundleAction(): Promise<{
       return { success: false, error: formatSupabaseError(firstErr) };
     }
 
+    const paymentsByInvoiceId = new Map<string, BillingPaymentRecord[]>();
+    if (!payRes.error && Array.isArray(payRes.data)) {
+      for (const p of payRes.data) {
+        const invId = String(p.invoice_id || '');
+        if (!invId) continue;
+        const arr = paymentsByInvoiceId.get(invId) || [];
+        arr.push({
+          id: String(p.payment_key || p.id),
+          date: String(p.payment_date || ''),
+          recordedAt: String(p.recorded_at || ''),
+          amount: Number(p.amount) || 0,
+          method: String(p.payment_method || 'Bank Transfer'),
+          reference: String(p.reference_no || ''),
+          note: p.notes ? String(p.notes) : undefined,
+          exchangeRateLkr:
+            p.exchange_rate_lkr !== null && p.exchange_rate_lkr !== undefined
+              ? Number(p.exchange_rate_lkr)
+              : undefined,
+          voided: Boolean(p.is_voided),
+          voidReason: p.void_reason ? String(p.void_reason) : undefined,
+          voidedAt: p.voided_at ? String(p.voided_at) : undefined,
+        });
+        paymentsByInvoiceId.set(invId, arr);
+      }
+    }
+
+    const customClientRows = (custRes.data || []).filter(
+      (c) => String(c.customer_type || '') === 'BILLING_CUSTOMER'
+    );
+
     return {
       success: true,
       data: {
         cloudReady: true,
-        customers: (custRes.data || []).map((c) => ({
+        customers: customClientRows.map((c) => ({
           id: String(c.id),
-          customerName: String(c.customer_name || ''),
-          companyName: String(c.company_name || ''),
+          customerName: String(c.contact_person || c.name || ''),
+          companyName: String(c.name || ''),
           email: String(c.email || ''),
           phone: String(c.phone || ''),
           billingAddress: String(c.billing_address || ''),
@@ -372,11 +413,14 @@ export async function fetchBillingBundleAction(): Promise<{
         })),
         quotes: (quoteRes.data || []).map((q) => {
           const parsedLines = parseLineItems(q.line_items);
+          const qCur = (['LKR', 'USD', 'EUR', 'GBP'].includes(String(q.currency || ''))
+            ? String(q.currency)
+            : parsedLines[0]?.currency || 'LKR') as BillingCurrency;
           return {
             id: String(q.id),
             quoteNumber: String(q.quote_number || ''),
             referenceNumber: String(q.reference_number || ''),
-            customerId: String(q.customer_id || ''),
+            customerId: String(q.customer_id || (q.client_id ? `erp-comp-${q.client_id}` : '')),
             customerName: String(q.customer_name || ''),
             companyName: String(q.company_name || ''),
             billingAddress: String(q.billing_address || ''),
@@ -385,7 +429,7 @@ export async function fetchBillingBundleAction(): Promise<{
             salesperson: String(q.salesperson || ''),
             subject: String(q.subject || ''),
             status: (q.status || 'DRAFT') as QuoteStatusType,
-            currency: parsedLines[0]?.currency || 'LKR',
+            currency: qCur,
             lineItems: parsedLines,
             subTotal: Number(q.sub_total) || 0,
             discountValue: Number(q.discount_value) || 0,
@@ -403,23 +447,31 @@ export async function fetchBillingBundleAction(): Promise<{
         invoices: (invRes.data || []).map((inv) => {
           const parsedLines = parseLineItems(inv.line_items);
           const payMeta = extractInvoicePaymentMeta(inv.line_items);
+          const invIdStr = String(inv.id);
+          const relationalPayments = paymentsByInvoiceId.get(invIdStr);
+          const invCur = (['LKR', 'USD', 'EUR', 'GBP'].includes(String(inv.currency || ''))
+            ? String(inv.currency)
+            : payMeta.currency || parsedLines[0]?.currency || 'LKR') as BillingCurrency;
           return {
-            id: String(inv.id),
+            id: invIdStr,
             invoiceNumber: String(inv.invoice_number || ''),
             orderNumber: String(inv.order_number || ''),
             quoteNumber: String(inv.quote_number || ''),
-            customerId: String(inv.customer_id || ''),
+            customerId: String(inv.customer_id || (inv.client_id ? `erp-comp-${inv.client_id}` : '')),
             customerName: String(inv.customer_name || ''),
             companyName: String(inv.company_name || ''),
             billingAddress: String(inv.billing_address || ''),
             shippingAddress: String(inv.shipping_address || ''),
+            isTaxInvoice: Boolean(inv.is_tax_invoice),
+            customerTaxNo: inv.customer_tax_no ? String(inv.customer_tax_no) : undefined,
+            supplierTaxNo: inv.supplier_tax_no ? String(inv.supplier_tax_no) : undefined,
             invoiceDate: String(inv.invoice_date || ''),
             paymentTerms: String(inv.payment_terms || 'Due On Receipt'),
             dueDate: String(inv.due_date || ''),
             salesperson: String(inv.salesperson || ''),
             subject: String(inv.subject || ''),
             status: (inv.status || 'DRAFT') as InvoiceStatusType,
-            currency: payMeta.currency || parsedLines[0]?.currency || 'LKR',
+            currency: invCur,
             lineItems: parsedLines,
             subTotal: Number(inv.sub_total) || 0,
             discountValue: Number(inv.discount_value) || 0,
@@ -430,9 +482,12 @@ export async function fetchBillingBundleAction(): Promise<{
             totalAmount: Number(inv.total_amount) || 0,
             amountPaid: Number(inv.amount_paid) || 0,
             balanceDue: Number(inv.balance_due) || 0,
-            paymentMethod: payMeta.paymentMethod,
-            paymentReference: payMeta.paymentReference,
-            paymentHistory: payMeta.paymentHistory,
+            paymentMethod: String(inv.payment_method || payMeta.paymentMethod || ''),
+            paymentReference: String(inv.payment_reference || payMeta.paymentReference || ''),
+            paymentHistory:
+              relationalPayments && relationalPayments.length > 0
+                ? relationalPayments
+                : payMeta.paymentHistory,
             customerNotes: String(inv.customer_notes || ''),
             termsAndConditions: String(inv.terms_and_conditions || DEFAULT_DINUSHA_TERMS),
             createdAt: String(inv.created_at || ''),
@@ -454,22 +509,28 @@ export async function saveBillingCustomerAction(
   const auth = await ensureBillingSession();
   if (!auth.ok) return { success: false, error: auth.error };
 
+  const companyOrName = (input.companyName || input.customerName || '').trim();
+  const contactName = (input.customerName || input.companyName || '').trim();
+
   const { data, error } = await supabaseAdmin
-    .from('billing_customers')
+    .from('clients')
     .insert({
-      customer_name: input.customerName,
-      company_name: input.companyName,
-      email: input.email,
-      phone: input.phone,
-      billing_address: input.billingAddress,
-      shipping_address: input.shippingAddress,
-      notes: input.notes,
+      name: companyOrName,
+      contact_person: contactName,
+      email: input.email || '',
+      phone: input.phone || '',
+      billing_address: input.billingAddress || '',
+      shipping_address: input.shippingAddress || '',
+      notes: input.notes || '',
+      customer_type: 'BILLING_CUSTOMER',
+      color_scheme: 'indigo',
+      is_active: true,
     })
     .select('*')
     .single();
 
   if (error) {
-    if (isMissingTableError(error)) {
+    if (isMissingTableError(error) || String(error.message || '').includes('billing_address')) {
       const created: BillingCustomer = {
         ...input,
         id: `cloud-cust-${Date.now()}`,
@@ -491,13 +552,13 @@ export async function saveBillingCustomerAction(
     success: true,
     data: {
       id: String(data.id),
-      customerName: String(data.customer_name),
-      companyName: String(data.company_name),
-      email: String(data.email),
-      phone: String(data.phone),
-      billingAddress: String(data.billing_address),
-      shippingAddress: String(data.shipping_address),
-      notes: String(data.notes),
+      customerName: String(data.contact_person || data.name || ''),
+      companyName: String(data.name || ''),
+      email: String(data.email || ''),
+      phone: String(data.phone || ''),
+      billingAddress: String(data.billing_address || ''),
+      shippingAddress: String(data.shipping_address || ''),
+      notes: String(data.notes || ''),
       source: 'CUSTOM',
     },
   };
@@ -563,6 +624,7 @@ export async function saveBillingQuoteAction(
   if (!auth.ok) return { success: false, error: auth.error };
 
   const rowPayload = {
+    client_id: resolveClientUuid(input.customerId),
     quote_number: input.quoteNumber,
     reference_number: input.referenceNumber,
     customer_id: input.customerId || null,
@@ -571,6 +633,7 @@ export async function saveBillingQuoteAction(
     billing_address: input.billingAddress,
     quote_date: input.quoteDate,
     expiry_date: input.expiryDate || null,
+    currency: input.currency || input.lineItems[0]?.currency || 'LKR',
     salesperson: input.salesperson,
     subject: input.subject,
     status: input.status,
@@ -696,7 +759,20 @@ export async function saveBillingInvoiceAction(
     },
   ];
 
+  const docCur = input.currency || input.lineItems[0]?.currency || 'LKR';
+  let linkedQuoteUuid: string | null = null;
+  if (input.quoteNumber) {
+    const { data: qMatch } = await supabaseAdmin
+      .from('billing_quotes')
+      .select('id')
+      .eq('quote_number', input.quoteNumber)
+      .maybeSingle();
+    if (qMatch?.id) linkedQuoteUuid = String(qMatch.id);
+  }
+
   const rowPayload = {
+    client_id: resolveClientUuid(input.customerId),
+    quote_id: linkedQuoteUuid,
     invoice_number: input.invoiceNumber,
     order_number: input.orderNumber,
     quote_number: input.quoteNumber,
@@ -708,6 +784,12 @@ export async function saveBillingInvoiceAction(
     invoice_date: input.invoiceDate,
     payment_terms: input.paymentTerms,
     due_date: input.dueDate,
+    currency: docCur,
+    is_tax_invoice: Boolean(input.isTaxInvoice),
+    customer_tax_no: input.customerTaxNo || '',
+    supplier_tax_no: input.supplierTaxNo || '',
+    payment_method: input.paymentMethod || '',
+    payment_reference: input.paymentReference || '',
     salesperson: input.salesperson,
     subject: input.subject,
     status: input.status,
@@ -749,7 +831,6 @@ export async function saveBillingInvoiceAction(
             : [savedInvoice, ...list],
         });
       }
-      const docCur = input.currency || input.lineItems[0]?.currency || 'LKR';
       await recordAuditLog({
         actor: {
           userId: auth.session.userId,
@@ -766,7 +847,39 @@ export async function saveBillingInvoiceAction(
     return { success: false, error: formatSupabaseError(error) };
   }
 
-  const docCur = input.currency || input.lineItems[0]?.currency || 'LKR';
+  // Sync relational partial payment records into public.billing_invoice_payments
+  const savedInvId = String(data.id);
+  const paymentList = Array.isArray(input.paymentHistory) ? input.paymentHistory : [];
+  const { error: delPayErr } = await supabaseAdmin
+    .from('billing_invoice_payments')
+    .delete()
+    .eq('invoice_id', savedInvId);
+
+  if (!delPayErr && paymentList.length > 0) {
+    const validRows = paymentList
+      .filter((p) => Number(p.amount) > 0)
+      .map((p) => ({
+        invoice_id: savedInvId,
+        payment_key: String(p.id || ''),
+        payment_date: p.date || input.invoiceDate,
+        recorded_at: p.recordedAt || new Date().toISOString(),
+        amount: Number(p.amount),
+        currency: docCur,
+        exchange_rate_lkr:
+          p.exchangeRateLkr && Number(p.exchangeRateLkr) > 0 ? Number(p.exchangeRateLkr) : null,
+        payment_method: p.method || 'Bank Transfer',
+        reference_no: p.reference || '',
+        notes: p.note || '',
+        recorded_by: auth.session.email || '',
+        is_voided: Boolean(p.voided),
+        voided_at: p.voidedAt || null,
+        void_reason: p.voidReason || null,
+      }));
+    if (validRows.length > 0) {
+      await supabaseAdmin.from('billing_invoice_payments').insert(validRows);
+    }
+  }
+
   await recordAuditLog({
     actor: {
       userId: auth.session.userId,
@@ -866,7 +979,12 @@ export async function deleteBillingDocumentAction(
     }
   }
 
-  const { error } = await supabaseAdmin.from(table).delete().eq('id', id);
+  const targetTable = table === 'billing_customers' ? 'clients' : table;
+  const deleteQuery =
+    table === 'billing_customers'
+      ? supabaseAdmin.from('clients').delete().eq('id', id).eq('customer_type', 'BILLING_CUSTOMER')
+      : supabaseAdmin.from(targetTable).delete().eq('id', id);
+  const { error } = await deleteQuery;
   if (error) {
     if (isMissingTableError(error)) {
       const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);

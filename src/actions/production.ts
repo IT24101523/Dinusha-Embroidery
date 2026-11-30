@@ -105,7 +105,7 @@ function mapCompany(row: Record<string, unknown>, idx = 0): ClientCompanyEntity 
   const [contactPart, packedAddress] = rawContact.includes(' ||| ')
     ? rawContact.split(' ||| ')
     : [rawContact, ''];
-  const address = String(row.address || packedAddress || '').trim();
+  const address = String(row.billing_address || row.address || packedAddress || '').trim();
   return {
     id: String(row.id),
     name: String(row.name || ''),
@@ -325,7 +325,18 @@ export async function saveCompanyAction(
       return { success: false, error: 'Contact person must be between 2 and 100 characters.' };
     }
 
-    const rowData = {
+    const unifiedRowData = {
+      name,
+      contact_person: contactPerson,
+      billing_address: address,
+      email,
+      phone,
+      color_scheme: payload.colorScheme || 'indigo',
+      is_active: true,
+      updated_at: new Date().toISOString(),
+    };
+
+    const legacyRowData = {
       name,
       contact_person: address ? `${contactPerson} ||| ${address}` : contactPerson,
       email,
@@ -335,13 +346,26 @@ export async function saveCompanyAction(
       updated_at: new Date().toISOString(),
     };
 
+    const isMissingBillingAddrCol = (err: { message?: string } | null) =>
+      !!err && String(err.message || '').toLowerCase().includes('billing_address');
+
     if (id) {
-      const { data, error } = await supabaseAdmin
+      let { data, error } = await supabaseAdmin
         .from('clients')
-        .update(rowData)
+        .update(unifiedRowData)
         .eq('id', id)
         .select()
         .single();
+      if (isMissingBillingAddrCol(error)) {
+        const retry = await supabaseAdmin
+          .from('clients')
+          .update(legacyRowData)
+          .eq('id', id)
+          .select()
+          .single();
+        data = retry.data;
+        error = retry.error;
+      }
       if (error) throw new Error(formatSupabaseError(error));
       await supabaseAdmin
         .from('styles')
@@ -350,11 +374,20 @@ export async function saveCompanyAction(
       revalidatePath('/');
       return { success: true, company: mapCompany(data) };
     } else {
-      const { data, error } = await supabaseAdmin
+      let { data, error } = await supabaseAdmin
         .from('clients')
-        .insert([rowData])
+        .insert([unifiedRowData])
         .select()
         .single();
+      if (isMissingBillingAddrCol(error)) {
+        const retry = await supabaseAdmin
+          .from('clients')
+          .insert([legacyRowData])
+          .select()
+          .single();
+        data = retry.data;
+        error = retry.error;
+      }
       if (error) throw new Error(formatSupabaseError(error));
       revalidatePath('/');
       return { success: true, company: mapCompany(data) };
