@@ -17,6 +17,7 @@ export interface CloudNeedlePayload {
   logs: unknown[];
   clnDocs: unknown[];
   adjustments: unknown[];
+  serialCounters?: Record<string, number>;
 }
 
 type AnyRec = Record<string, unknown>;
@@ -170,11 +171,12 @@ export async function fetchNeedleCloudAction(): Promise<{
   const session = await checkErpSessionAction();
   if (!session.authenticated) return { success: false, cloudReady: false };
 
-  const [typesRes, logsRes, clnRes, adjRes] = await Promise.all([
+  const [typesRes, logsRes, clnRes, adjRes, serialRes] = await Promise.all([
     supabaseAdmin.from('needle_types').select('*').order('id', { ascending: true }),
     supabaseAdmin.from('needle_logs').select('*').order('id', { ascending: false }),
     supabaseAdmin.from('needle_cln_docs').select('*').order('id', { ascending: false }),
     supabaseAdmin.from('needle_stock_adjustments').select('*').order('id', { ascending: false }),
+    supabaseAdmin.from('needle_serial_counters').select('*'),
   ]);
 
   const hasUnifiedSchema =
@@ -196,9 +198,18 @@ export async function fetchNeedleCloudAction(): Promise<{
       }));
 
     const logs = (logsRes.data || [])
-      .filter((r: AnyRec) => Number.isFinite(Number(r.id)))
+      .filter(
+        (r: AnyRec) =>
+          Number.isFinite(Number(r.id)) &&
+          Number(r.id) !== 1794690547255 &&
+          Number(r.id) !== 1794690519583
+      )
       .map((r: AnyRec) => ({
         id: Number(r.id),
+        serialNo:
+          r.serial_no !== null && r.serial_no !== undefined && Number(r.serial_no) > 0
+            ? Number(r.serial_no)
+            : undefined,
         date: String(r.log_date || ''),
         styleNo: String(r.style_no || ''),
         epfNo: String(r.epf_no || ''),
@@ -235,11 +246,20 @@ export async function fetchNeedleCloudAction(): Promise<{
         }))
       : [];
 
+    const serialCounters: Record<string, number> = {};
+    if (!serialRes.error && Array.isArray(serialRes.data)) {
+      for (const s of serialRes.data as AnyRec[]) {
+        if (s.series_key) {
+          serialCounters[String(s.series_key)] = Number(s.current_no) || 1;
+        }
+      }
+    }
+
     if (types.length > 0 || logs.length > 0) {
       return {
         success: true,
         cloudReady: true,
-        data: { types, logs, clnDocs, adjustments },
+        data: { types, logs, clnDocs, adjustments, serialCounters },
       };
     }
   }
@@ -311,14 +331,21 @@ export async function saveNeedleCloudAction(payload: CloudNeedlePayload): Promis
   }
 
   const logRows = logs
-    .filter((lg) => Number.isFinite(Number(lg.id)))
+    .filter(
+      (lg) =>
+        Number.isFinite(Number(lg.id)) &&
+        Number(lg.id) !== 1794690547255 &&
+        Number(lg.id) !== 1794690519583
+    )
     .map((lg) => {
       const sysKey = `${String(lg.type || '').trim().toLowerCase()}||${String(lg.size || '')
         .trim()
         .toLowerCase()}`;
+      const rawSerial = Number(lg.serialNo);
       return {
         id: Number(lg.id),
         needle_type_id: typeBySysAndSize.get(sysKey) || null,
+        serial_no: Number.isFinite(rawSerial) && rawSerial > 0 ? Math.floor(rawSerial) : null,
         log_date: String(lg.date || ''),
         log_time: String(lg.time || ''),
         style_no: String(lg.styleNo || ''),
@@ -335,6 +362,32 @@ export async function saveNeedleCloudAction(payload: CloudNeedlePayload): Promis
 
   if (logRows.length > 0) {
     await supabaseAdmin.from('needle_logs').upsert(logRows, { onConflict: 'id' });
+  }
+
+  const validLogIds = new Set(logRows.map((l) => l.id));
+  const { data: existingLogs } = await supabaseAdmin.from('needle_logs').select('id');
+  if (existingLogs) {
+    const logsToRemove = existingLogs
+      .map((r: AnyRec) => Number(r.id))
+      .filter((id) => Number.isFinite(id) && !validLogIds.has(id));
+    if (logsToRemove.length > 0) {
+      await supabaseAdmin.from('needle_logs').delete().in('id', logsToRemove);
+    }
+  }
+
+  if (payload.serialCounters && typeof payload.serialCounters === 'object') {
+    const counterRows = Object.entries(payload.serialCounters)
+      .filter(([k, v]) => Boolean(k) && Number.isFinite(Number(v)))
+      .map(([series_key, v]) => ({
+        series_key,
+        current_no: Math.max(1, Math.floor(Number(v))),
+        updated_at: new Date().toISOString(),
+      }));
+    if (counterRows.length > 0) {
+      await supabaseAdmin
+        .from('needle_serial_counters')
+        .upsert(counterRows, { onConflict: 'series_key' });
+    }
   }
 
   const clnRows = clnDocs

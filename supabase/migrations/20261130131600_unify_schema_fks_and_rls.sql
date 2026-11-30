@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS public.needle_logs (
   machine_id UUID REFERENCES public.machines(id) ON DELETE SET NULL,
   employee_id UUID REFERENCES public.employees(id) ON DELETE SET NULL,
   style_id UUID REFERENCES public.styles(id) ON DELETE SET NULL,
+  serial_no INTEGER,
   log_date TEXT NOT NULL,
   log_time TEXT NOT NULL DEFAULT '',
   style_no TEXT NOT NULL DEFAULT '',
@@ -252,6 +253,23 @@ CREATE TABLE IF NOT EXISTS public.needle_logs (
   action_type TEXT NOT NULL DEFAULT 'BROKEN',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.needle_logs ADD COLUMN IF NOT EXISTS serial_no INTEGER;
+
+CREATE TABLE IF NOT EXISTS public.needle_serial_counters (
+  series_key TEXT PRIMARY KEY,
+  current_no INTEGER NOT NULL DEFAULT 1,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.needle_serial_counters (series_key, current_no)
+VALUES
+  ('75/11', 106),
+  ('90/14_chenille', 60),
+  ('60/8', 4),
+  ('90/14', 1),
+  ('65/9', 235)
+ON CONFLICT (series_key) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS public.needle_cln_docs (
   id BIGINT PRIMARY KEY,
@@ -344,16 +362,16 @@ VALUES
   (1795693094322, 'Groz-Beckert', '75/11',          '-',   '-',    231, 100)
 ON CONFLICT (id) DO NOTHING;
 
--- Backfill Live Needle Logs (3 rows from Storage needle_control_v1.json) + auto-link FKs
+-- Backfill Live Needle Logs (excluding deleted test SWITCH rows) + auto-link FKs
 INSERT INTO public.needle_logs (
   id, needle_type_id, log_date, style_no, epf_no, seam_location,
   needle_size, needle_type, log_time, traced, mc_number, sign_by, action_type
 )
 VALUES
-  (1794690727892, 1794690488686, '2026-11-14', '11231', 'EPF 3 - AAN Nuwanjith',    'Back Crest Embroidery', '311', 'qqqqqqq1',  '02:41',    'Y', 'Machine 11', '',                         'BROKEN'),
-  (1794690547255, 1794690488686, '2026-11-14', 'qq',    'EPF 3 - AAN Nuwanjith',    'qq',                    '311', 'qqqqqqq1',  '02:39 AM', '-', 'qqq',        'EPF 3 - AAN Nuwanjith',    'SWITCH'),
-  (1794690519583, 1794688760076, '2026-11-14', '1',     'EPF 2 - Nipula Nuwanjith', '113',                   '9',   'db 75 /09', '02:38 AM', '-', '11',         'EPF 2 - Nipula Nuwanjith', 'SWITCH')
+  (1794690727892, 1794690488686, '2026-11-14', '11231', 'EPF 3 - AAN Nuwanjith', 'Back Crest Embroidery', '311', 'qqqqqqq1', '02:41', 'Y', 'Machine 11', '', 'BROKEN')
 ON CONFLICT (id) DO NOTHING;
+
+DELETE FROM public.needle_logs WHERE id IN (1794690547255, 1794690519583);
 
 UPDATE public.needle_logs nl
 SET machine_id = m.id

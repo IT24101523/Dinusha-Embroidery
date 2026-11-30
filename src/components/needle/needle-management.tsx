@@ -38,6 +38,66 @@ const STORAGE_TYPES_KEY = 'dinusha_needle_types_v2';
 const STORAGE_LOGS_KEY = 'dinusha_needle_logs_v2';
 const STORAGE_CLN_DOCS_KEY = 'dinusha_needle_cln_docs_v1';
 const STORAGE_ADMIN_ADJUSTMENTS_KEY = 'dinusha_needle_admin_adjustments_v1';
+const STORAGE_SERIAL_COUNTERS_KEY = 'dinusha_needle_serial_counters_v1';
+
+const PURGED_LEGACY_LOG_IDS = new Set<number>([1794690547255, 1794690519583]);
+
+const SERIAL_SERIES_DEFINITIONS: Array<{
+  key: string;
+  label: string;
+  defaultCurrent: number;
+}> = [
+  { key: '75/11', label: '75/11', defaultCurrent: 106 },
+  { key: '90/14_chenille', label: '90/14 Chenille', defaultCurrent: 60 },
+  { key: '60/8', label: '60/8', defaultCurrent: 4 },
+  { key: '90/14', label: '90/14', defaultCurrent: 1 },
+  { key: '65/9', label: '65/9', defaultCurrent: 235 },
+];
+
+const DEFAULT_SERIAL_COUNTERS: Record<string, number> = {
+  '75/11': 106,
+  '90/14_chenille': 60,
+  '60/8': 4,
+  '90/14': 1,
+  '65/9': 235,
+};
+
+function getNeedleSerialSeries(
+  size: string,
+  point = '',
+  system = '',
+  ref = ''
+): { key: string; label: string } {
+  const hay = `${size || ''} ${point || ''} ${system || ''} ${ref || ''}`.toLowerCase();
+  if (hay.includes('90/14') && (hay.includes('chenil') || hay.includes('ce*'))) {
+    return { key: '90/14_chenille', label: '90/14 Chenille' };
+  }
+  if (hay.includes('90/14')) {
+    return { key: '90/14', label: '90/14' };
+  }
+  if (hay.includes('75/11')) {
+    return { key: '75/11', label: '75/11' };
+  }
+  if (hay.includes('60/8') || hay.includes('60/08')) {
+    return { key: '60/8', label: '60/8' };
+  }
+  if (hay.includes('65/9') || hay.includes('65/09')) {
+    return { key: '65/9', label: '65/9' };
+  }
+  const cleanSize = (size || '').trim();
+  return {
+    key: cleanSize.toLowerCase() || 'other',
+    label: cleanSize || 'Other',
+  };
+}
+
+function formatClnNeedleLabel(n: Pick<NeedleTypeItem, 'system' | 'size' | 'point'>): string {
+  const pt = (n.point || '').trim();
+  if (pt && pt !== '-' && !n.size.toLowerCase().includes(pt.toLowerCase())) {
+    return `${n.system} / ${n.size} (${pt})`;
+  }
+  return `${n.system} / ${n.size}`;
+}
 
 const ADJUSTMENT_REASON_PRESETS = [
   'Physical Stock Audit Correction',
@@ -135,6 +195,7 @@ export type NeedleActionType = 'BROKEN' | 'BLUNT' | 'MISSING' | 'SWITCH';
 
 export interface NeedleRecordLog {
   id: number;
+  serialNo?: number;
   date: string;
   styleNo: string;
   epfNo: string;
@@ -151,6 +212,7 @@ export interface NeedleRecordLog {
 export interface ClnSavedDoc {
   id: number;
   docNo: string;
+  serialNo?: number;
   savedAt: string;
   date: string;
   brokenTime: string;
@@ -197,6 +259,7 @@ export type NeedleSubTab =
   | 'cln'
   | 'switchNeedle'
   | 'recordBroken'
+  | 'recordBlunt'
   | 'newNeedleType'
   | 'restockNeedle';
 
@@ -255,13 +318,33 @@ export function NeedleManagement({
       const saved = localStorage.getItem(STORAGE_LOGS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as NeedleRecordLog[];
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          return parsed.filter((r) => !PURGED_LEGACY_LOG_IDS.has(Number(r.id)));
+        }
       }
     } catch {
       // Ignore storage errors
     }
     return DEFAULT_RECORD_LOGS;
   });
+
+  const [serialCounters, setSerialCounters] = useState<Record<string, number>>(() => {
+    if (typeof window === 'undefined') return { ...DEFAULT_SERIAL_COUNTERS };
+    try {
+      const saved = localStorage.getItem(STORAGE_SERIAL_COUNTERS_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Record<string, number>;
+        if (parsed && typeof parsed === 'object') {
+          return { ...DEFAULT_SERIAL_COUNTERS, ...parsed };
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return { ...DEFAULT_SERIAL_COUNTERS };
+  });
+  const [editingSerialKey, setEditingSerialKey] = useState<string | null>(null);
+  const [editingSerialValue, setEditingSerialValue] = useState<string>('');
 
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
@@ -271,6 +354,10 @@ export function NeedleManagement({
   const [floorIncharge, setFloorIncharge] = useState('');
   const [weekNo, setWeekNo] = useState('');
   const [searchDate, setSearchDate] = useState('');
+  const [recordSheetActionFilter, setRecordSheetActionFilter] = useState<
+    'ALL' | NeedleActionType
+  >('ALL');
+  const [confirmDeleteLogId, setConfirmDeleteLogId] = useState<number | null>(null);
 
   // Switch Needle form
   const [switchOperator, setSwitchOperator] = useState('');
@@ -314,7 +401,7 @@ export function NeedleManagement({
   const [editingThresholdVal, setEditingThresholdVal] = useState<string>('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
-  // Record Broken / Blunt form (all parts must be traced; missing parts go to CLN tab)
+  // Record Broken form (dedicated tab — NO serial numbering)
   const todayStr = new Date().toISOString().split('T')[0];
   const [brokenDate, setBrokenDate] = useState(todayStr);
   const [brokenStyle, setBrokenStyle] = useState('');
@@ -323,7 +410,17 @@ export function NeedleManagement({
   const [brokenSeam, setBrokenSeam] = useState('');
   const [brokenNeedleId, setBrokenNeedleId] = useState<number>(0);
   const [brokenTime, setBrokenTime] = useState(() => getCurrentTimeHHMM());
-  const [brokenActionType, setBrokenActionType] = useState<'BROKEN' | 'BLUNT'>('BROKEN');
+
+  // Record Blunt form (dedicated tab — WITH per-size serial numbering)
+  const [bluntDate, setBluntDate] = useState(todayStr);
+  const [bluntStyle, setBluntStyle] = useState('');
+  const [bluntEpf, setBluntEpf] = useState('');
+  const [bluntMc, setBluntMc] = useState('');
+  const [bluntSeam, setBluntSeam] = useState('');
+  const [bluntNeedleId, setBluntNeedleId] = useState<number>(0);
+  const [bluntTime, setBluntTime] = useState(() => getCurrentTimeHHMM());
+  const [bluntSerialOverride, setBluntSerialOverride] = useState<string>('');
+  const [clnSerialOverride, setClnSerialOverride] = useState<string>('');
 
   // New Needle Type form
   const [newSystem, setNewSystem] = useState('');
@@ -388,9 +485,12 @@ export function NeedleManagement({
       .then((res) => {
         if (!active || !res.success || !res.cloudReady || !res.data) return;
         const cTypes = (res.data.types || []) as NeedleTypeItem[];
-        const cLogs = (res.data.logs || []) as NeedleRecordLog[];
+        const cLogs = ((res.data.logs || []) as NeedleRecordLog[]).filter(
+          (l) => !PURGED_LEGACY_LOG_IDS.has(Number(l.id))
+        );
         const cCln = (res.data.clnDocs || []) as ClnSavedDoc[];
         const cAdj = (res.data.adjustments || []) as NeedleStockAdjustmentLog[];
+        const cSerials = res.data.serialCounters;
 
         const mergeArr = <T extends { id: number }>(cloudArr: T[], locArr: T[]): T[] => {
           const map = new Map<number, T>();
@@ -402,9 +502,25 @@ export function NeedleManagement({
         };
 
         setNeedleTypes((prev) => mergeArr(cTypes, prev));
-        setRecordLogs((prev) => mergeArr(cLogs, prev).sort((a, b) => b.id - a.id));
+        setRecordLogs((prev) =>
+          mergeArr(cLogs, prev.filter((l) => !PURGED_LEGACY_LOG_IDS.has(Number(l.id)))).sort(
+            (a, b) => b.id - a.id
+          )
+        );
         setSavedClnDocs((prev) => mergeArr(cCln, prev).sort((a, b) => b.id - a.id));
         setAdminAdjustments((prev) => mergeArr(cAdj, prev).sort((a, b) => b.id - a.id));
+        if (cSerials && typeof cSerials === 'object' && Object.keys(cSerials).length > 0) {
+          setSerialCounters((prev) => {
+            const next = { ...DEFAULT_SERIAL_COUNTERS, ...prev };
+            for (const [k, v] of Object.entries(cSerials)) {
+              const num = Number(v);
+              if (Number.isFinite(num) && num >= 1) {
+                next[k] = Math.max(next[k] || 1, num);
+              }
+            }
+            return next;
+          });
+        }
         setNeedleCloudSynced(true);
       })
       .catch(() => {});
@@ -418,6 +534,7 @@ export function NeedleManagement({
       localStorage.setItem(STORAGE_TYPES_KEY, JSON.stringify(needleTypes));
       localStorage.setItem(STORAGE_LOGS_KEY, JSON.stringify(recordLogs));
       localStorage.setItem(STORAGE_CLN_DOCS_KEY, JSON.stringify(savedClnDocs));
+      localStorage.setItem(STORAGE_SERIAL_COUNTERS_KEY, JSON.stringify(serialCounters));
     } catch {
       // Ignore storage errors
     }
@@ -427,9 +544,10 @@ export function NeedleManagement({
         logs: recordLogs,
         clnDocs: savedClnDocs,
         adjustments: adminAdjustments,
+        serialCounters,
       }).catch(() => {});
     }
-  }, [needleTypes, recordLogs, savedClnDocs, adminAdjustments, needleCloudSynced]);
+  }, [needleTypes, recordLogs, savedClnDocs, adminAdjustments, serialCounters, needleCloudSynced]);
 
   const lowStockItems = useMemo(
     () => needleTypes.filter((n) => n.stock <= getLowStockThreshold(n)),
@@ -501,6 +619,57 @@ export function NeedleManagement({
     () => needleTypes.find((n) => n.id === brokenNeedleId) || null,
     [needleTypes, brokenNeedleId]
   );
+
+  const selectedBluntNeedle = useMemo(
+    () => needleTypes.find((n) => n.id === bluntNeedleId) || null,
+    [needleTypes, bluntNeedleId]
+  );
+
+  const selectedBluntSeries = useMemo(
+    () =>
+      selectedBluntNeedle
+        ? getNeedleSerialSeries(
+            selectedBluntNeedle.size,
+            selectedBluntNeedle.point,
+            selectedBluntNeedle.system,
+            selectedBluntNeedle.ref
+          )
+        : null,
+    [selectedBluntNeedle]
+  );
+
+  const selectedBluntCurrentSerial = useMemo(() => {
+    if (!selectedBluntSeries) return null;
+    return serialCounters[selectedBluntSeries.key] ?? DEFAULT_SERIAL_COUNTERS[selectedBluntSeries.key] ?? 1;
+  }, [selectedBluntSeries, serialCounters]);
+
+  const matchedClnNeedleType = useMemo(() => {
+    if (!clnNeedleSpec) return null;
+    return (
+      needleTypes.find(
+        (n) =>
+          formatClnNeedleLabel(n) === clnNeedleSpec || `${n.system} / ${n.size}` === clnNeedleSpec
+      ) || null
+    );
+  }, [needleTypes, clnNeedleSpec]);
+
+  const selectedClnSeries = useMemo(() => {
+    if (!clnNeedleSpec) return null;
+    if (matchedClnNeedleType) {
+      return getNeedleSerialSeries(
+        matchedClnNeedleType.size,
+        matchedClnNeedleType.point,
+        matchedClnNeedleType.system,
+        matchedClnNeedleType.ref
+      );
+    }
+    return getNeedleSerialSeries(clnNeedleSpec);
+  }, [clnNeedleSpec, matchedClnNeedleType]);
+
+  const selectedClnCurrentSerial = useMemo(() => {
+    if (!selectedClnSeries) return null;
+    return serialCounters[selectedClnSeries.key] ?? DEFAULT_SERIAL_COUNTERS[selectedClnSeries.key] ?? 1;
+  }, [selectedClnSeries, serialCounters]);
 
   const startEditLowStockThreshold = (n: NeedleTypeItem) => {
     setEditingThresholdId(n.id);
@@ -611,12 +780,16 @@ export function NeedleManagement({
   };
 
   const filteredLogs = useMemo(() => {
-    if (!searchDate) return recordLogs;
-    return recordLogs.filter((r) => r.date === searchDate);
-  }, [recordLogs, searchDate]);
+    return recordLogs.filter((r) => {
+      if (PURGED_LEGACY_LOG_IDS.has(Number(r.id))) return false;
+      if (searchDate && r.date !== searchDate) return false;
+      if (recordSheetActionFilter !== 'ALL' && r.actionType !== recordSheetActionFilter) return false;
+      return true;
+    });
+  }, [recordLogs, searchDate, recordSheetActionFilter]);
 
   const clnNeedleOptions = useMemo(() => {
-    const fromStock = Array.from(new Set(needleTypes.map((n) => `${n.system} / ${n.size}`)));
+    const fromStock = Array.from(new Set(needleTypes.map((n) => formatClnNeedleLabel(n))));
     if (clnNeedleSpec && !fromStock.includes(clnNeedleSpec)) {
       return [clnNeedleSpec, ...fromStock];
     }
@@ -689,6 +862,12 @@ export function NeedleManagement({
     [styles, brokenStyle]
   );
 
+  const bluntStylePartOptions = useMemo(
+    () => getPartsForStyleLabel(bluntStyle),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [styles, bluntStyle]
+  );
+
   const handleClnStyleChange = (nextStyleLabel: string) => {
     setClnStyle(nextStyleLabel);
     const nextParts = getPartsForStyleLabel(nextStyleLabel);
@@ -716,6 +895,16 @@ export function NeedleManagement({
       setBrokenSeam(nextParts[0]);
     } else if (!nextParts.includes(brokenSeam)) {
       setBrokenSeam('');
+    }
+  };
+
+  const handleBluntStyleChange = (nextStyleLabel: string) => {
+    setBluntStyle(nextStyleLabel);
+    const nextParts = getPartsForStyleLabel(nextStyleLabel);
+    if (nextParts.length === 1) {
+      setBluntSeam(nextParts[0]);
+    } else if (!nextParts.includes(bluntSeam)) {
+      setBluntSeam('');
     }
   };
 
@@ -872,7 +1061,7 @@ export function NeedleManagement({
       traced: 'Y',
       mcNumber: brokenMc.trim(),
       sign: '',
-      actionType: brokenActionType,
+      actionType: 'BROKEN',
     };
 
     setRecordLogs((prev) => [newLog, ...prev]);
@@ -881,11 +1070,114 @@ export function NeedleManagement({
     setBrokenEpf('');
     setBrokenMc('');
     setBrokenSeam('');
-    setBrokenTime('');
+    setBrokenTime(getCurrentTimeHHMM());
     showSuccess(
-      `Recorded ${brokenActionType} needle (${reqNeedle.system} ${reqNeedle.size}) & deducted 1 Pc from stock.`
+      `Recorded BROKEN needle (${reqNeedle.system} ${reqNeedle.size}) & deducted 1 Pc from stock.`
     );
+    setRecordSheetActionFilter('ALL');
     setSubTab('recordSheet');
+  };
+
+  const handleBluntRecord = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (needleTypes.length === 0) {
+      showError('Please add at least one needle type in Stock Directory first.');
+      return;
+    }
+    if (!bluntDate || bluntDate > todayStr) {
+      showError('Please enter a valid date (today or earlier).');
+      return;
+    }
+    if (!bluntStyle.trim() || bluntStyle.trim().length > 60) {
+      showError('Please enter a valid Style No. (max 60 characters).');
+      return;
+    }
+    if (bluntEpf.trim().length < 2 || bluntEpf.trim().length > 80) {
+      showError('Please select or enter a valid EPF No / Name (2-80 characters).');
+      return;
+    }
+    if (!bluntMc.trim() || bluntMc.trim().length > 30) {
+      showError('Please select or enter a valid MC Number.');
+      return;
+    }
+    if (!bluntSeam.trim() || bluntSeam.trim().length > 60) {
+      showError('Please enter a valid Seam Location (max 60 characters).');
+      return;
+    }
+    if (!bluntTime.trim()) {
+      showError('Please enter the time of the incident.');
+      return;
+    }
+
+    const reqNeedle = needleTypes.find((n) => n.id === bluntNeedleId);
+    if (!reqNeedle) {
+      showError('Please select a valid Needle Spec.');
+      return;
+    }
+    if (reqNeedle.stock <= 0) {
+      showError(`Selected needle (${reqNeedle.system} ${reqNeedle.size}) is out of stock.`);
+      return;
+    }
+
+    const series = getNeedleSerialSeries(
+      reqNeedle.size,
+      reqNeedle.point,
+      reqNeedle.system,
+      reqNeedle.ref
+    );
+    const defaultSerial =
+      serialCounters[series.key] ?? DEFAULT_SERIAL_COUNTERS[series.key] ?? 1;
+    const usedSerial =
+      bluntSerialOverride.trim() !== ''
+        ? Math.max(1, Math.floor(Number(bluntSerialOverride) || defaultSerial))
+        : defaultSerial;
+
+    setNeedleTypes((prev) =>
+      prev.map((n) => (n.id === reqNeedle.id ? { ...n, stock: Math.max(0, n.stock - 1) } : n))
+    );
+
+    setSerialCounters((prev) => ({
+      ...prev,
+      [series.key]: Math.max(prev[series.key] ?? defaultSerial, usedSerial) + 1,
+    }));
+
+    const newLog: NeedleRecordLog = {
+      id: Date.now(),
+      serialNo: usedSerial,
+      date: bluntDate,
+      styleNo: bluntStyle.trim(),
+      epfNo: bluntEpf.trim(),
+      seamLocation: bluntSeam.trim(),
+      size: reqNeedle.size,
+      type: reqNeedle.system,
+      time: bluntTime.trim(),
+      traced: 'Y',
+      mcNumber: bluntMc.trim(),
+      sign: '',
+      actionType: 'BLUNT',
+    };
+
+    setRecordLogs((prev) => [newLog, ...prev]);
+
+    setBluntStyle('');
+    setBluntEpf('');
+    setBluntMc('');
+    setBluntSeam('');
+    setBluntSerialOverride('');
+    setBluntTime(getCurrentTimeHHMM());
+    showSuccess(
+      `Recorded BLUNT needle #${usedSerial} (${series.label}) — Next ${series.label} Serial No is #${
+        Math.max(defaultSerial, usedSerial) + 1
+      }. Deducted 1 Pc from stock.`
+    );
+    setRecordSheetActionFilter('ALL');
+    setSubTab('recordSheet');
+  };
+
+  const handleDeleteRecordLog = (logId: number) => {
+    setRecordLogs((prev) => prev.filter((r) => r.id !== logId));
+    setConfirmDeleteLogId(null);
+    showSuccess('Deleted needle record entry.');
   };
 
   const handleSaveNewType = (e: React.FormEvent) => {
@@ -1102,6 +1394,7 @@ export function NeedleManagement({
     setClnSearchTime('');
     setClnRevNo('');
     setClnRevDate('');
+    setClnSerialOverride('');
     setStatusMsg(null);
   };
 
@@ -1114,6 +1407,7 @@ export function NeedleManagement({
     setClnSection(doc.section);
     setClnProduction(doc.production);
     setClnNeedleSpec(doc.needleSpec);
+    setClnSerialOverride(doc.serialNo ? String(doc.serialNo) : '');
     setClnEpf(doc.epf);
     setClnStyle(doc.style);
     setClnOperation(doc.operation);
@@ -1157,9 +1451,29 @@ export function NeedleManagement({
       }
     }
 
+    let assignedSerial = existing?.serialNo;
+    if (!existing && selectedClnSeries) {
+      const defSerial =
+        serialCounters[selectedClnSeries.key] ??
+        DEFAULT_SERIAL_COUNTERS[selectedClnSeries.key] ??
+        1;
+      assignedSerial =
+        clnSerialOverride.trim() !== ''
+          ? Math.max(1, Math.floor(Number(clnSerialOverride) || defSerial))
+          : defSerial;
+      setSerialCounters((prev) => ({
+        ...prev,
+        [selectedClnSeries.key]:
+          Math.max(prev[selectedClnSeries.key] ?? defSerial, assignedSerial || defSerial) + 1,
+      }));
+    } else if (existing && clnSerialOverride.trim() !== '') {
+      assignedSerial = Math.max(1, Math.floor(Number(clnSerialOverride) || existing.serialNo || 1));
+    }
+
     const nextDoc: ClnSavedDoc = {
       id: existing ? existing.id : Date.now(),
       docNo,
+      serialNo: assignedSerial,
       savedAt: nowIso,
       date: clnDate,
       brokenTime: clnBrokenTime,
@@ -1189,6 +1503,32 @@ export function NeedleManagement({
     );
     setEditingClnDocId(nextDoc.id);
 
+    if (!existing) {
+      if (matchedClnNeedleType && matchedClnNeedleType.stock > 0) {
+        setNeedleTypes((prev) =>
+          prev.map((n) =>
+            n.id === matchedClnNeedleType.id ? { ...n, stock: Math.max(0, n.stock - 1) } : n
+          )
+        );
+      }
+      const missingLog: NeedleRecordLog = {
+        id: Date.now() + 1,
+        serialNo: assignedSerial,
+        date: clnDate,
+        styleNo: clnStyle.trim(),
+        epfNo: clnEpf,
+        seamLocation: clnOperation,
+        size: matchedClnNeedleType ? matchedClnNeedleType.size : selectedClnSeries?.label || clnNeedleSpec,
+        type: matchedClnNeedleType ? matchedClnNeedleType.system : clnNeedleSpec,
+        time: clnBrokenTime || getCurrentTimeHHMM(),
+        traced: 'N',
+        mcNumber: clnMachine,
+        sign: docNo,
+        actionType: 'MISSING',
+      };
+      setRecordLogs((prev) => [missingLog, ...prev]);
+    }
+
     if (andPrint) {
       setStatusMsg(null);
       setTimeout(() => {
@@ -1197,8 +1537,10 @@ export function NeedleManagement({
     } else {
       showSuccess(
         existing
-          ? `Updated saved checklist ${nextDoc.docNo}.`
-          : `Saved CLN-01 checklist ${nextDoc.docNo} to archive list.`
+          ? `Updated saved checklist ${nextDoc.docNo}${nextDoc.serialNo ? ` (Serial #${nextDoc.serialNo})` : ''}.`
+          : `Saved CLN-01 checklist ${nextDoc.docNo}${
+              nextDoc.serialNo ? ` with Running Needle No. #${nextDoc.serialNo}` : ''
+            } & recorded MISSING log.`
       );
     }
     return true;
@@ -1229,6 +1571,94 @@ export function NeedleManagement({
     setStatusMsg(null);
     window.print();
   };
+
+  const renderSerialCounterBar = (activeKey?: string | null) => (
+    <div className="bg-white rounded-2xl border border-amber-200/90 shadow-xs p-3.5 print:hidden">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+        <div className="flex items-center gap-2">
+          <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black uppercase tracking-wider">
+            Blunt &amp; Missing Running Numbers
+          </span>
+          <span className="text-[11px] font-semibold text-slate-600">
+            Applies ONLY to <strong>Blunt</strong> &amp; <strong>Missing</strong> needles (Broken needles do NOT use serial numbering)
+          </span>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+        {SERIAL_SERIES_DEFINITIONS.map((s) => {
+          const curVal = serialCounters[s.key] ?? s.defaultCurrent;
+          const isEditing = editingSerialKey === s.key;
+          const isHighlighted = activeKey === s.key;
+          return (
+            <div
+              key={s.key}
+              className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 transition ${
+                isHighlighted
+                  ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-300/60'
+                  : 'bg-slate-50/90 border-slate-200'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="text-[10px] font-extrabold uppercase text-slate-500 truncate">
+                  {s.label}
+                </div>
+                {isEditing ? (
+                  <div className="flex items-center gap-1 mt-1">
+                    <input
+                      type="number"
+                      min={1}
+                      max={999999}
+                      value={editingSerialValue}
+                      onChange={(e) => setEditingSerialValue(e.target.value)}
+                      className="w-16 px-1.5 py-0.5 bg-white border border-persian-500 rounded text-xs font-mono font-black text-slate-900 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const parsed = Math.max(1, Math.floor(Number(editingSerialValue) || 1));
+                        setSerialCounters((prev) => ({ ...prev, [s.key]: parsed }));
+                        setEditingSerialKey(null);
+                        showSuccess(`Updated ${s.label} current running number to #${parsed}.`);
+                      }}
+                      className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                      title="Save serial number"
+                    >
+                      <Check className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingSerialKey(null)}
+                      className="p-1 rounded bg-slate-200 text-slate-700 hover:bg-slate-300 cursor-pointer"
+                      title="Cancel"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-base font-mono font-black text-persian-900">
+                    #{curVal}
+                  </div>
+                )}
+              </div>
+              {!isEditing && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingSerialKey(s.key);
+                    setEditingSerialValue(String(curVal));
+                  }}
+                  title={`Adjust ${s.label} running number`}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-persian-800 hover:bg-white border border-transparent hover:border-slate-200 transition cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 
   return (
     <div className="space-y-5">
@@ -1346,6 +1776,7 @@ export function NeedleManagement({
               },
               { id: 'switchNeedle', label: 'Switch Needle', icon: RefreshCw },
               { id: 'recordBroken', label: 'Record Broken', icon: AlertTriangle },
+              { id: 'recordBlunt', label: 'Record Blunt', icon: Pin },
               { id: 'recordSheet', label: 'Broken & Issued Sheet', icon: FileText },
               {
                 id: 'cln',
@@ -1907,14 +2338,22 @@ export function NeedleManagement({
       {/* TAB 2: BROKEN & ISSUED RECORD SHEET */}
       {/* ================================================================= */}
       {subTab === 'recordSheet' && (
-        <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-6 print:border-none print:shadow-none print:p-0">
+        <div className="space-y-4">
+          {renderSerialCounterBar(null)}
+          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-6 print:border-none print:shadow-none print:p-0">
           <div className="border-b-2 border-black pb-3 mb-4 flex flex-wrap justify-between items-center gap-3">
             <div>
               <h2 className="text-xl font-black text-black uppercase tracking-tight">
                 DINUSHA EMBROIDERY
               </h2>
               <p className="text-xs font-bold text-slate-800 uppercase">
-                NEEDLE BROKEN &amp; EXCHANGE RECORD SHEET
+                {recordSheetActionFilter === 'BROKEN'
+                  ? 'NEEDLE BROKEN RECORD SHEET'
+                  : recordSheetActionFilter === 'BLUNT'
+                  ? 'NEEDLE BLUNT RECORD SHEET'
+                  : recordSheetActionFilter === 'MISSING'
+                  ? 'NEEDLE MISSING RECORD SHEET'
+                  : 'NEEDLE BROKEN & EXCHANGE RECORD SHEET'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-4 text-xs font-bold text-slate-800">
@@ -1941,9 +2380,33 @@ export function NeedleManagement({
 
           {/* Filter Bar (Hidden on Print) */}
           <div className="mb-4 p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3 print:hidden">
-            <div className="flex items-center gap-2.5">
-              <Search className="w-4 h-4 text-slate-400" />
-              <label className="text-xs font-bold text-slate-700">Filter by Date:</label>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="inline-flex flex-wrap items-center gap-1 bg-white p-1 rounded-xl border border-slate-200">
+                {(
+                  [
+                    { id: 'ALL', label: 'All' },
+                    { id: 'BROKEN', label: 'Broken' },
+                    { id: 'BLUNT', label: 'Blunt (#)' },
+                    { id: 'MISSING', label: 'Missing (#)' },
+                    { id: 'SWITCH', label: 'Switch' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setRecordSheetActionFilter(f.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer ${
+                      recordSheetActionFilter === f.id
+                        ? 'bg-persian-800 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+              <Search className="w-4 h-4 text-slate-400 ml-1" />
+              <label className="text-xs font-bold text-slate-700">Date:</label>
               <input
                 type="date"
                 value={searchDate}
@@ -1969,6 +2432,7 @@ export function NeedleManagement({
             <table className="w-full text-left text-[11px] border-collapse border border-black">
               <thead className="bg-slate-100 text-black font-extrabold uppercase text-[10px] border-b-2 border-black">
                 <tr>
+                  <th className="border border-black p-2 text-center">NEEDLE NO.</th>
                   <th className="border border-black p-2">DATE</th>
                   <th className="border border-black p-2">STYLE NO.</th>
                   <th className="border border-black p-2">EPF NO / NAME</th>
@@ -1982,50 +2446,103 @@ export function NeedleManagement({
                   <th className="border border-black p-2 text-center w-48">
                     REF. NEEDLE PARTS (TAPE AREA)
                   </th>
+                  {isSuperAdmin && (
+                    <th className="border border-black p-2 text-center print:hidden">DEL</th>
+                  )}
                 </tr>
               </thead>
               <tbody>
                 {filteredLogs.length === 0 ? (
                   <tr>
-                    <td colSpan={11} className="border border-black p-6 text-center text-slate-500">
-                      No needle exchange records match this date.
+                    <td
+                      colSpan={isSuperAdmin ? 13 : 12}
+                      className="border border-black p-6 text-center text-slate-500"
+                    >
+                      No needle exchange records match this filter.
                     </td>
                   </tr>
                 ) : (
-                  filteredLogs.map((r) => (
-                    <tr key={r.id} className="hover:bg-slate-50">
-                      <td className="border border-black p-2 font-mono font-bold whitespace-nowrap">
-                        {r.date}
-                      </td>
-                      <td className="border border-black p-2 font-semibold">{r.styleNo}</td>
-                      <td className="border border-black p-2 font-semibold">{r.epfNo}</td>
-                      <td className="border border-black p-2">{r.seamLocation}</td>
-                      <td className="border border-black p-2 font-mono font-bold">({r.size})</td>
-                      <td className="border border-black p-2 font-bold">{r.type}</td>
-                      <td className="border border-black p-2 whitespace-nowrap">{r.time}</td>
-                      <td className="border border-black p-2 text-center font-bold">{r.traced}</td>
-                      <td className="border border-black p-2 font-bold">{r.mcNumber}</td>
-                      <td className="border border-black p-2">{r.sign}</td>
-                      <td className="border border-black p-1.5 bg-slate-50/50">
-                        {r.actionType === 'BROKEN' || r.actionType === 'BLUNT' ? (
-                          <div className="border-2 border-dashed border-slate-400 bg-white p-1 rounded text-center h-11 flex flex-col justify-center items-center">
-                            <span className="text-[9px] text-slate-500 font-bold uppercase">
-                              Tape Needle Part Here
+                  filteredLogs.map((r) => {
+                    const showSerial =
+                      (r.actionType === 'BLUNT' || r.actionType === 'MISSING') && r.serialNo;
+                    return (
+                      <tr key={r.id} className="hover:bg-slate-50">
+                        <td className="border border-black p-2 text-center font-mono font-black">
+                          {showSerial ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300">
+                              #{r.serialNo}
                             </span>
-                            <span className="text-[8px] text-slate-400">({r.actionType})</span>
-                          </div>
-                        ) : r.actionType === 'MISSING' ? (
-                          <div className="bg-rose-100 text-rose-800 font-black text-[11px] p-1.5 rounded text-center border border-rose-300">
-                            MISSING
-                          </div>
-                        ) : (
-                          <div className="bg-indigo-100 text-indigo-900 font-black text-[11px] p-1.5 rounded text-center border border-indigo-300">
-                            SWITCH
-                          </div>
+                          ) : (
+                            <span className="text-slate-400">-</span>
+                          )}
+                        </td>
+                        <td className="border border-black p-2 font-mono font-bold whitespace-nowrap">
+                          {r.date}
+                        </td>
+                        <td className="border border-black p-2 font-semibold">{r.styleNo}</td>
+                        <td className="border border-black p-2 font-semibold">{r.epfNo}</td>
+                        <td className="border border-black p-2">{r.seamLocation}</td>
+                        <td className="border border-black p-2 font-mono font-bold">({r.size})</td>
+                        <td className="border border-black p-2 font-bold">{r.type}</td>
+                        <td className="border border-black p-2 whitespace-nowrap">{r.time}</td>
+                        <td className="border border-black p-2 text-center font-bold">{r.traced}</td>
+                        <td className="border border-black p-2 font-bold">{r.mcNumber}</td>
+                        <td className="border border-black p-2">{r.sign}</td>
+                        <td className="border border-black p-1.5 bg-slate-50/50">
+                          {r.actionType === 'BROKEN' || r.actionType === 'BLUNT' ? (
+                            <div className="border-2 border-dashed border-slate-400 bg-white p-1 rounded text-center h-11 flex flex-col justify-center items-center">
+                              <span className="text-[9px] text-slate-500 font-bold uppercase">
+                                Tape Needle Part Here
+                              </span>
+                              <span className="text-[8px] text-slate-400">
+                                ({r.actionType}
+                                {showSerial ? ` • #${r.serialNo}` : ''})
+                              </span>
+                            </div>
+                          ) : r.actionType === 'MISSING' ? (
+                            <div className="bg-rose-100 text-rose-800 font-black text-[11px] p-1.5 rounded text-center border border-rose-300">
+                              MISSING{showSerial ? ` (#${r.serialNo})` : ''}
+                            </div>
+                          ) : (
+                            <div className="bg-indigo-100 text-indigo-900 font-black text-[11px] p-1.5 rounded text-center border border-indigo-300">
+                              SWITCH
+                            </div>
+                          )}
+                        </td>
+                        {isSuperAdmin && (
+                          <td className="border border-black p-1.5 text-center print:hidden">
+                            {confirmDeleteLogId === r.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteRecordLog(r.id)}
+                                  className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                                >
+                                  Yes
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteLogId(null)}
+                                  className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold cursor-pointer"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteLogId(r.id)}
+                                title="Delete row"
+                                className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </td>
                         )}
-                      </td>
-                    </tr>
-                  ))
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -2035,12 +2552,13 @@ export function NeedleManagement({
             <p className="font-bold">Instructions for Physical Needle Issue File:</p>
             <p>
               • <strong>Broken / Blunt Needles:</strong> Stick returned needle parts into the
-              right-hand box using clear transparent tape.
+              right-hand box using clear transparent tape. (Blunt &amp; Missing carry per-size running serial numbers; Broken does not.)
             </p>
             <p>
-              • <strong>Missing / Switch:</strong> The system stamps &ldquo;MISSING&rdquo; or
+              • <strong>Missing / Switch:</strong> The system stamps &ldquo;MISSING&rdquo; (with Serial #) or
               &ldquo;SWITCH&rdquo; directly into the box.
             </p>
+          </div>
           </div>
         </div>
       )}
@@ -2050,6 +2568,7 @@ export function NeedleManagement({
       {/* ================================================================= */}
       {subTab === 'cln' && (
         <div className="space-y-5">
+          {renderSerialCounterBar(selectedClnSeries?.key || null)}
           {/* Saved CLN-01 Documents Archive List (Hidden on Print) */}
           <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden print:hidden">
             <div className="px-5 py-3.5 border-b border-slate-100 bg-slate-50/80 flex flex-wrap items-center justify-between gap-3">
@@ -2143,6 +2662,11 @@ export function NeedleManagement({
                           <td className="py-2.5 px-4 font-mono font-extrabold text-persian-800">
                             <div className="flex items-center gap-1.5">
                               <span>{doc.docNo}</span>
+                              {doc.serialNo && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300 text-[10px] font-black">
+                                  #{doc.serialNo}
+                                </span>
+                              )}
                               {isLoaded && (
                                 <span className="px-1.5 py-0.2 rounded bg-persian-800 text-white text-[9px] font-bold font-sans uppercase">
                                   Loaded
@@ -2405,13 +2929,16 @@ export function NeedleManagement({
             <table className="w-full border-collapse border border-black">
               <tbody>
                 <tr>
-                  <td className="w-[26%] border-r border-black p-1.5 text-center font-bold">
+                  <td className="w-[22%] border-r border-black p-1.5 text-center font-bold">
                     Needle Type &amp; Size
                   </td>
-                  <td className="w-[34%] border-r border-black p-1">
+                  <td className="w-[26%] border-r border-black p-1">
                     <select
                       value={clnNeedleSpec}
-                      onChange={(e) => setClnNeedleSpec(e.target.value)}
+                      onChange={(e) => {
+                        setClnNeedleSpec(e.target.value);
+                        setClnSerialOverride('');
+                      }}
                       className="cln-select w-full font-bold bg-slate-50 border border-slate-300 rounded px-1.5 py-1 text-[11px]"
                     >
                       <option value="">
@@ -2425,6 +2952,28 @@ export function NeedleManagement({
                         </option>
                       ))}
                     </select>
+                  </td>
+                  <td className="w-[14%] border-r border-black p-1 text-center bg-amber-50/70 print:bg-transparent">
+                    <div className="text-[9px] font-extrabold uppercase text-amber-900 print:text-black">
+                      Needle No.
+                    </div>
+                    {selectedClnSeries ? (
+                      <input
+                        type="number"
+                        min={1}
+                        value={
+                          clnSerialOverride !== ''
+                            ? clnSerialOverride
+                            : activeEditingClnDoc?.serialNo
+                            ? String(activeEditingClnDoc.serialNo)
+                            : String(selectedClnCurrentSerial ?? 1)
+                        }
+                        onChange={(e) => setClnSerialOverride(e.target.value)}
+                        className="w-full text-center font-mono font-black text-xs text-amber-950 bg-white border border-amber-300 rounded px-1 py-0.5 print:border-none print:bg-transparent"
+                      />
+                    ) : (
+                      <div className="font-mono font-bold text-slate-400">—</div>
+                    )}
                   </td>
                   <td className="w-[20%] border-r border-black p-1.5 text-center font-bold">
                     Operator EPF No
@@ -3039,7 +3588,7 @@ export function NeedleManagement({
       )}
 
       {/* ================================================================= */}
-      {/* TAB 5: RECORD BROKEN / BLUNT NEEDLE (TRACED ONLY) */}
+      {/* TAB 5A: RECORD BROKEN NEEDLE (DEDICATED TAB — NO SERIAL NUMBER) */}
       {/* ================================================================= */}
       {subTab === 'recordBroken' && (
         <div className="max-w-4xl mx-auto">
@@ -3050,7 +3599,7 @@ export function NeedleManagement({
                 Register Needle Types First
               </h3>
               <p className="text-xs text-slate-500">
-                Broken / Blunt needle record karanna kalin Stock Directory eke needle spec ekak register karanna.
+                Broken needle record karanna kalin Stock Directory eke needle spec ekak register karanna.
               </p>
               <button
                 type="button"
@@ -3072,31 +3621,16 @@ export function NeedleManagement({
                   </div>
                   <div>
                     <h3 className="text-sm font-extrabold">
-                      Record Broken / Blunt Needle (All Parts Traced)
+                      Record Broken Needle (All Parts Traced)
                     </h3>
                     <p className="text-[11px] text-blue-200">
-                      Needle piece ekak missing nam Missing Checklist (CLN) tab eka use karanna.
+                      Broken needles walata serial number yanne na • Blunt nam &ldquo;Record Blunt&rdquo; tab eka use karanna • Missing nam CLN tab eka use karanna.
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 bg-persian-900/70 p-1 rounded-xl border border-persian-700">
-                  {(['BROKEN', 'BLUNT'] as const).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setBrokenActionType(t)}
-                      className={`px-3.5 py-1.5 rounded-lg text-[11px] font-extrabold transition cursor-pointer ${
-                        brokenActionType === t
-                          ? t === 'BROKEN'
-                            ? 'bg-rose-600 text-white shadow-xs'
-                            : 'bg-amber-400 text-persian-950 shadow-xs'
-                          : 'text-blue-200 hover:text-white'
-                      }`}
-                    >
-                      {t}
-                    </button>
-                  ))}
-                </div>
+                <span className="px-3 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-extrabold">
+                  BROKEN (No Serial #)
+                </span>
               </div>
 
               <div className="p-5 space-y-5">
@@ -3239,7 +3773,8 @@ export function NeedleManagement({
                       <option value={0}>-- Select Needle Spec --</option>
                       {needleTypes.map((n) => (
                         <option key={n.id} value={n.id} disabled={n.stock <= 0}>
-                          {n.system} — Size {n.size} (
+                          {n.system} — Size {n.size}
+                          {n.point && n.point !== '-' ? ` (${n.point})` : ''} (
                           {n.stock <= 0 ? 'OUT OF STOCK' : `Stock: ${n.stock} Pcs`})
                         </option>
                       ))}
@@ -3272,9 +3807,278 @@ export function NeedleManagement({
                 <div className="flex items-center justify-end pt-1">
                   <button
                     type="submit"
-                    className="px-6 py-3 rounded-xl bg-persian-800 hover:bg-persian-600 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+                    className="px-6 py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
                   >
-                    Save {brokenActionType} Record (Traced) &amp; Deduct 1 Pc
+                    Save BROKEN Record (Traced) &amp; Deduct 1 Pc
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 5B: RECORD BLUNT NEEDLE (DEDICATED TAB — WITH SERIAL NUMBER) */}
+      {/* ================================================================= */}
+      {subTab === 'recordBlunt' && (
+        <div className="max-w-4xl mx-auto space-y-4">
+          {renderSerialCounterBar(selectedBluntSeries?.key || null)}
+          {needleTypes.length === 0 ? (
+            <div className="bg-white rounded-2xl border-2 border-dashed border-slate-300 p-10 text-center space-y-3">
+              <Pin className="w-9 h-9 text-slate-300 mx-auto" />
+              <h3 className="text-sm font-extrabold text-slate-800">
+                Register Needle Types First
+              </h3>
+              <p className="text-xs text-slate-500">
+                Blunt needle record karanna kalin Stock Directory eke needle spec ekak register karanna.
+              </p>
+              <button
+                type="button"
+                onClick={() => setSubTab('newNeedleType')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-persian-800 text-white text-xs font-bold cursor-pointer"
+              >
+                <PlusCircle className="w-3.5 h-3.5" /> Add Needle Type
+              </button>
+            </div>
+          ) : (
+            <form
+              onSubmit={handleBluntRecord}
+              className="bg-white rounded-2xl border border-slate-200/90 shadow-soft overflow-hidden"
+            >
+              <div className="bg-persian-800 text-white px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-amber-400/20 text-amber-300 flex items-center justify-center">
+                    <Pin className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-extrabold">
+                      Record Blunt Needle (With Per-Size Running Serial Number)
+                    </h3>
+                    <p className="text-[11px] text-blue-200">
+                      Blunt saha Missing walata needle size eka anuwa auto serial number ekak yanawa.
+                    </p>
+                  </div>
+                </div>
+                {selectedBluntSeries && selectedBluntCurrentSerial !== null ? (
+                  <span className="px-3.5 py-1.5 rounded-xl bg-amber-400 text-persian-950 text-xs font-black font-mono shadow-xs">
+                    {selectedBluntSeries.label} Running No: #
+                    {bluntSerialOverride !== '' ? bluntSerialOverride : selectedBluntCurrentSerial}
+                  </span>
+                ) : (
+                  <span className="px-3 py-1 rounded-lg bg-amber-400/20 text-amber-200 border border-amber-300/30 text-[11px] font-extrabold">
+                    BLUNT (Numbered)
+                  </span>
+                )}
+              </div>
+
+              <div className="p-5 space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Date *</label>
+                    <input
+                      type="date"
+                      max={todayStr}
+                      value={bluntDate}
+                      onChange={(e) => setBluntDate(e.target.value)}
+                      required
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-mono font-bold outline-none focus:border-persian-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Exchange Time *
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="time"
+                        value={bluntTime}
+                        onChange={(e) => setBluntTime(e.target.value)}
+                        required
+                        className="flex-1 bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-mono font-bold outline-none focus:border-persian-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setBluntTime(getCurrentTimeHHMM())}
+                        title="Set current time"
+                        className="px-2.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Clock className="w-3.5 h-3.5" />
+                        Now
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Operator EPF / Name *
+                    </label>
+                    <select
+                      value={bluntEpf}
+                      onChange={(e) => setBluntEpf(e.target.value)}
+                      required
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-semibold outline-none focus:border-persian-500"
+                    >
+                      <option value="">-- Select Production Staff --</option>
+                      {productionStaffEmployees.map((emp) => (
+                        <option key={emp.id} value={`EPF ${emp.epfNo} - ${emp.fullName}`}>
+                          EPF #{emp.epfNo} - {emp.fullName} ({emp.role})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Machine Number *
+                    </label>
+                    <select
+                      value={bluntMc}
+                      onChange={(e) => setBluntMc(e.target.value)}
+                      required
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-semibold outline-none focus:border-persian-500"
+                    >
+                      <option value="">-- Select Machine --</option>
+                      {machineOptions.map((mc) => (
+                        <option key={mc} value={mc}>
+                          {mc}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Style No. *
+                    </label>
+                    {styleOptions.length > 0 ? (
+                      <select
+                        value={bluntStyle}
+                        onChange={(e) => handleBluntStyleChange(e.target.value)}
+                        required
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-semibold outline-none focus:border-persian-500"
+                      >
+                        <option value="">-- Select Style --</option>
+                        {styleOptions.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        maxLength={60}
+                        required
+                        placeholder="Enter Style No."
+                        value={bluntStyle}
+                        onChange={(e) => handleBluntStyleChange(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-semibold outline-none focus:border-persian-500"
+                      />
+                    )}
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Part / Seam Location *
+                    </label>
+                    <select
+                      value={bluntSeam}
+                      onChange={(e) => setBluntSeam(e.target.value)}
+                      required
+                      disabled={!bluntStyle.trim() && !bluntSeam}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-semibold outline-none focus:border-persian-500 disabled:opacity-60"
+                    >
+                      <option value="">
+                        {!bluntStyle.trim()
+                          ? '-- Select Style First --'
+                          : bluntStylePartOptions.length === 0
+                          ? '-- No Parts for This Style --'
+                          : '-- Select Part --'}
+                      </option>
+                      {bluntStylePartOptions.map((partName) => (
+                        <option key={partName} value={partName}>
+                          {partName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Blunt / Replacement Needle Spec *
+                    </label>
+                    <select
+                      value={bluntNeedleId}
+                      onChange={(e) => {
+                        setBluntNeedleId(Number(e.target.value));
+                        setBluntSerialOverride('');
+                      }}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-bold text-slate-800 outline-none focus:border-persian-500"
+                    >
+                      <option value={0}>-- Select Needle Spec --</option>
+                      {needleTypes.map((n) => (
+                        <option key={n.id} value={n.id} disabled={n.stock <= 0}>
+                          {n.system} — Size {n.size}
+                          {n.point && n.point !== '-' ? ` (${n.point})` : ''} (
+                          {n.stock <= 0 ? 'OUT OF STOCK' : `Stock: ${n.stock} Pcs`})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-extrabold text-amber-900 mb-1">
+                      Needle Serial No. (#) *
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      disabled={!selectedBluntSeries}
+                      value={
+                        selectedBluntSeries
+                          ? bluntSerialOverride !== ''
+                            ? bluntSerialOverride
+                            : String(selectedBluntCurrentSerial ?? 1)
+                          : ''
+                      }
+                      onChange={(e) => setBluntSerialOverride(e.target.value)}
+                      placeholder="Select Needle First"
+                      className="w-full bg-amber-50 border-2 border-amber-400 rounded-xl p-2.5 text-xs font-mono font-black text-amber-950 outline-none focus:border-persian-600 disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+
+                {/* Live Serial + Stock Impact Preview */}
+                {selectedBluntNeedle && selectedBluntSeries && selectedBluntCurrentSerial !== null && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50/80 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-amber-950">
+                    <span>
+                      Series <strong>{selectedBluntSeries.label}</strong> Serial No:{' '}
+                      <strong className="font-mono text-sm">
+                        #{bluntSerialOverride !== '' ? bluntSerialOverride : selectedBluntCurrentSerial}
+                      </strong>{' '}
+                      <span className="text-amber-800 font-normal">
+                        (Next after save: #
+                        {(bluntSerialOverride !== ''
+                          ? Math.max(1, Math.floor(Number(bluntSerialOverride) || 1))
+                          : selectedBluntCurrentSerial) + 1}
+                        )
+                      </span>
+                    </span>
+                    <span>
+                      Stock:{' '}
+                      <strong className="font-mono">
+                        {selectedBluntNeedle.stock} → {Math.max(0, selectedBluntNeedle.stock - 1)} Pcs
+                      </strong>
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end pt-1">
+                  <button
+                    type="submit"
+                    className="px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold shadow-sm transition cursor-pointer"
+                  >
+                    Save BLUNT Record
+                    {selectedBluntSeries && selectedBluntCurrentSerial !== null
+                      ? ` (#${bluntSerialOverride !== '' ? bluntSerialOverride : selectedBluntCurrentSerial})`
+                      : ''}{' '}
+                    &amp; Deduct 1 Pc
                   </button>
                 </div>
               </div>

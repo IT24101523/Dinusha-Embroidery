@@ -478,6 +478,16 @@ export function PayrollManager({
                     },
                   },
                   {
+                    id: 'needle-recordBlunt',
+                    label: 'Record Blunt Needle',
+                    icon: Pin,
+                    isSelected: activeTab === 'needle' && needleSubTab === 'recordBlunt',
+                    onSelect: () => {
+                      setActiveTab('needle');
+                      setNeedleSubTab('recordBlunt');
+                    },
+                  },
+                  {
                     id: 'needle-newNeedleType',
                     label: 'New Needle Type',
                     icon: PlusCircle,
