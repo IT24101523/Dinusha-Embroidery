@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo, useId } from 'react';
+import React, { useState, useMemo, useId, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { logoutFromErpAction } from '@/actions/auth';
@@ -140,6 +140,27 @@ export function PayrollManager({
   const toggleMenu = (key: string) => {
     setOpenMenus((prev) => ({ ...prev, [key]: !prev[key] }));
   };
+
+  // Prevent mouse-wheel scrolling from accidentally changing focused <input type="number"> values
+  useEffect(() => {
+    const preventNumberInputScroll = (e: WheelEvent) => {
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement && active.type === 'number') {
+        active.blur();
+      } else if (e.target instanceof HTMLInputElement && e.target.type === 'number') {
+        e.target.blur();
+      }
+    };
+    document.addEventListener('wheel', preventNumberInputScroll, {
+      passive: true,
+      capture: true,
+    });
+    return () => {
+      document.removeEventListener('wheel', preventNumberInputScroll, {
+        capture: true,
+      });
+    };
+  }, []);
   const [employees, setEmployees] = useState<EmployeeEntity[]>(initialEmployees);
   const [productionBundle, setProductionBundle] =
     useState<ProductionBundle>(initialProductionBundle);
