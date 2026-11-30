@@ -788,22 +788,46 @@ export function ProductionManagement({
 
   const THREAD_WASTAGE_MULTIPLIER = 1.25;
 
-  const totalReqCones = useMemo(
-    () =>
-      draftParts.reduce(
-        (partSum, part) =>
-          partSum +
-          part.threads.reduce(
-            (threadSum, thread) =>
-              threadSum +
-              (thread.mLen * THREAD_WASTAGE_MULTIPLIER * part.qty) /
-                (thread.cLen || 5000),
-            0
-          ),
-        0
-      ),
-    [draftParts]
-  );
+  const styleThreadSummary = useMemo(() => {
+    const map = new Map<
+      string,
+      { color: string; shade: string; brand: string; totalCones: number; partCount: number }
+    >();
+
+    draftParts.forEach((part) => {
+      const seenInPart = new Set<string>();
+      part.threads.forEach((thread) => {
+        const cones =
+          (thread.mLen * THREAD_WASTAGE_MULTIPLIER * part.qty) / (thread.cLen || 5000);
+        const colorLabel = thread.color.trim();
+        const shadeLabel = thread.shade.trim();
+        const brandLabel = (thread.brand || '').trim();
+
+        if (!colorLabel && !shadeLabel && cones <= 0) return;
+
+        const key = `${colorLabel.toLowerCase()}||${shadeLabel.toLowerCase()}||${brandLabel.toLowerCase()}`;
+        const existing = map.get(key);
+        if (existing) {
+          existing.totalCones += cones;
+          if (!seenInPart.has(key)) {
+            existing.partCount += 1;
+            seenInPart.add(key);
+          }
+        } else {
+          map.set(key, {
+            color: colorLabel || 'Unnamed Color',
+            shade: shadeLabel || '—',
+            brand: brandLabel || '—',
+            totalCones: cones,
+            partCount: 1,
+          });
+          seenInPart.add(key);
+        }
+      });
+    });
+
+    return Array.from(map.values());
+  }, [draftParts]);
 
   // Ensure draft parts use an actual registered needle when stockNeedles loads
   useEffect(() => {
@@ -4767,22 +4791,13 @@ export function ProductionManagement({
         <div className="space-y-6 print:hidden">
           <div className="bg-white p-6 rounded-2xl shadow-xs border border-slate-200">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
-              <div className="flex flex-wrap items-center gap-3">
-                <h3
-                  id={`${uid}-style-form-title`}
-                  className="font-extrabold text-sm uppercase text-slate-600 flex items-center gap-2"
-                >
-                  <Layers className="w-4 h-4 text-persian-500" />
-                  {editingStyleId ? 'Edit Master Style Hierarchy' : 'Register Master Style Hierarchy'}
-                </h3>
-                <span
-                  title="Sum of required cones across all parts (Mach. Len × 1.25 × Part Qty ÷ Cone Size)"
-                  className="px-3 py-1 rounded-full text-xs font-extrabold border bg-persian-50 text-persian-800 border-persian-200 inline-flex items-center gap-1.5 font-mono"
-                >
-                  <span>Total Req. Cones ({draftParts.length} {draftParts.length === 1 ? 'Part' : 'Parts'}):</span>
-                  <span className="text-persian-900 font-black">{totalReqCones.toFixed(2)}</span>
-                </span>
-              </div>
+              <h3
+                id={`${uid}-style-form-title`}
+                className="font-extrabold text-sm uppercase text-slate-600 flex items-center gap-2"
+              >
+                <Layers className="w-4 h-4 text-persian-500" />
+                {editingStyleId ? 'Edit Master Style Hierarchy' : 'Register Master Style Hierarchy'}
+              </h3>
               <span className="text-xs text-slate-500">
                 Needle Spec is synced with Needle Stock Directory • Client is synced with Company CRUD
               </span>
@@ -5142,9 +5157,6 @@ export function ProductionManagement({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="px-3 py-1.5 rounded-lg text-xs font-extrabold border bg-persian-50 text-persian-800 border-persian-200 font-mono">
-                      All Parts Total: {totalReqCones.toFixed(2)} Cones
-                    </span>
                     {draftParts.length > 1 && (
                       <button
                         type="button"
@@ -5171,6 +5183,56 @@ export function ProductionManagement({
                       <Plus className="w-3.5 h-3.5" /> Add Blank Part
                     </button>
                   </div>
+                </div>
+
+                {/* Per-Color / Thread Shade Total Cones Summary Across All Parts */}
+                <div className="mb-4 bg-persian-50/50 border border-persian-200/80 rounded-xl p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                    <h5 className="text-[11px] font-black uppercase tracking-wider text-persian-900">
+                      Style Thread Cones Summary (Per Color &amp; Shade # — All Parts)
+                    </h5>
+                    <span className="text-[10px] font-semibold text-slate-500">
+                      {styleThreadSummary.length}{' '}
+                      {styleThreadSummary.length === 1 ? 'Thread Color' : 'Thread Colors'}
+                    </span>
+                  </div>
+                  {styleThreadSummary.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      Pahala parts wala thread colour, shade # saha machine length fill karanna — mulu style ekatama eka eka colour eken yana cones gana methana penwai.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+                      {styleThreadSummary.map((item, idx) => (
+                        <div
+                          key={`${item.color}-${item.shade}-${item.brand}-${idx}`}
+                          className="bg-white border border-slate-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2 shadow-2xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-extrabold text-slate-800 truncate">
+                                {item.color}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-mono font-bold text-slate-700">
+                                #{item.shade}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-slate-500 font-semibold mt-0.5">
+                              {item.brand}
+                              {item.partCount > 1 ? ` • ${item.partCount} parts` : ''}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="text-sm font-black font-mono text-persian-800">
+                              {item.totalCones.toFixed(2)}
+                            </div>
+                            <div className="text-[9px] font-bold uppercase text-slate-400">
+                              Cones
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-4">
