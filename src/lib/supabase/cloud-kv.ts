@@ -1,4 +1,4 @@
-import { supabaseAdmin } from './admin';
+import { supabaseAdmin, supabaseUrl, supabaseServiceKey } from './admin';
 
 const CLOUD_LEDGER_BUCKET = 'dinusha-erp-ledgers';
 let bucketVerified = false;
@@ -32,24 +32,29 @@ export async function readCloudLedger<T>(
   if (!ready) return { cloudReady: false, data: fallback };
 
   try {
-    const { data, error } = await supabaseAdmin.storage
-      .from(CLOUD_LEDGER_BUCKET)
-      .download(`ledgers/${key}.json`);
+    // Use cache-busted direct Storage REST URL with cache: 'no-store' so Cloudflare CDN
+    // never serves a stale snapshot right after an item is deleted or updated.
+    const cb = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const directUrl = `${supabaseUrl}/storage/v1/object/${CLOUD_LEDGER_BUCKET}/ledgers/${encodeURIComponent(
+      key
+    )}.json?cb=${cb}`;
 
-    if (error || !data) {
-      const msg = String(error?.message || '').toLowerCase();
-      if (
-        msg.includes('not found') ||
-        msg.includes('object not found') ||
-        (error as { statusCode?: string | number } | null)?.statusCode === '404' ||
-        (error as { status?: number } | null)?.status === 400
-      ) {
-        return { cloudReady: true, data: fallback };
-      }
+    const res = await fetch(directUrl, {
+      method: 'GET',
+      headers: {
+        apikey: supabaseServiceKey,
+        Authorization: `Bearer ${supabaseServiceKey}`,
+        'Cache-Control': 'no-cache, no-store, max-age=0',
+        Pragma: 'no-cache',
+      },
+      cache: 'no-store',
+    });
+
+    if (!res.ok) {
       return { cloudReady: true, data: fallback };
     }
 
-    const text = await data.text();
+    const text = await res.text();
     if (!text.trim()) return { cloudReady: true, data: fallback };
     return { cloudReady: true, data: JSON.parse(text) as T };
   } catch {

@@ -27,7 +27,19 @@ import {
 
 const STORAGE_ITEMS_KEY = 'dinusha_normal_inventory_items_v1';
 const STORAGE_LOGS_KEY = 'dinusha_normal_inventory_logs_v1';
+const STORAGE_INV_DELETED_KEY = 'dinusha_normal_inventory_deleted_ids_v1';
 const MAX_STOCK_LIMIT = 500000;
+
+function readLocalInvDeletedItemIds(): number[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_INV_DELETED_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isFinite) : [];
+  } catch {
+    return [];
+  }
+}
 
 export type NormalInventoryCategory =
   | 'Backing'
@@ -219,13 +231,16 @@ export function NormalInventoryManagement({
     if (externalSubTab) setSubTab(externalSubTab);
   }, [externalSubTab]);
 
+  const [deletedItemIds, setDeletedItemIds] = useState<number[]>(readLocalInvDeletedItemIds);
+
   const [items, setItems] = useState<NormalInventoryItem[]>(() => {
     if (typeof window === 'undefined') return [];
     try {
+      const delSet = new Set<number>(readLocalInvDeletedItemIds());
       const saved = localStorage.getItem(STORAGE_ITEMS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as NormalInventoryItem[];
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) return parsed.filter((i) => !delSet.has(Number(i.id)));
       }
     } catch {
       // Ignore localStorage error
@@ -254,13 +269,25 @@ export function NormalInventoryManagement({
     fetchInventoryCloudAction()
       .then((res) => {
         if (!active || !res.success || !res.cloudReady || !res.data) return;
-        const cloudItems = (res.data.items || []) as NormalInventoryItem[];
+        const mergedDel = Array.from(
+          new Set<number>([
+            ...readLocalInvDeletedItemIds(),
+            ...((res.data.deletedItemIds || []).map(Number).filter(Number.isFinite)),
+          ])
+        );
+        const delSet = new Set<number>(mergedDel);
+        const cloudItems = ((res.data.items || []) as NormalInventoryItem[]).filter(
+          (x) => !delSet.has(Number(x.id))
+        );
         const cloudLogs = (res.data.logs || []) as NormalInventoryLog[];
+        setDeletedItemIds(mergedDel);
         setItems((prev) => {
           const map = new Map<number, NormalInventoryItem>();
-          cloudItems.forEach((x) => map.set(x.id, x));
+          cloudItems.forEach((x) => {
+            if (!delSet.has(Number(x.id))) map.set(x.id, x);
+          });
           prev.forEach((x) => {
-            if (!map.has(x.id)) map.set(x.id, x);
+            if (!delSet.has(Number(x.id)) && !map.has(x.id)) map.set(x.id, x);
           });
           return Array.from(map.values());
         });
@@ -283,14 +310,15 @@ export function NormalInventoryManagement({
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_ITEMS_KEY, JSON.stringify(items));
+      localStorage.setItem(STORAGE_INV_DELETED_KEY, JSON.stringify(deletedItemIds));
     } catch {
       // Ignore storage errors
     }
     if (cloudSynced) {
-      saveInventoryCloudAction({ items, logs }).catch(() => {});
+      saveInventoryCloudAction({ items, logs, deletedItemIds }).catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, cloudSynced]);
+  }, [items, deletedItemIds, cloudSynced]);
 
   useEffect(() => {
     try {
@@ -299,7 +327,7 @@ export function NormalInventoryManagement({
       // Ignore storage errors
     }
     if (cloudSynced) {
-      saveInventoryCloudAction({ items, logs }).catch(() => {});
+      saveInventoryCloudAction({ items, logs, deletedItemIds }).catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [logs, cloudSynced]);
@@ -675,7 +703,19 @@ export function NormalInventoryManagement({
   };
 
   const handleDeleteItem = (item: NormalInventoryItem) => {
-    setItems((prev) => prev.filter((i) => i.id !== item.id));
+    const nextItems = items.filter((i) => i.id !== item.id);
+    const nextDeleted = Array.from(new Set<number>([...deletedItemIds, item.id]));
+    setDeletedItemIds(nextDeleted);
+    setItems(nextItems);
+    try {
+      localStorage.setItem(STORAGE_ITEMS_KEY, JSON.stringify(nextItems));
+      localStorage.setItem(STORAGE_INV_DELETED_KEY, JSON.stringify(nextDeleted));
+    } catch {
+      // Ignore storage errors
+    }
+    saveInventoryCloudAction({ items: nextItems, logs, deletedItemIds: nextDeleted }).catch(
+      () => {}
+    );
     showSuccess(`Removed "${item.itemName}" from Normal Inventory.`);
   };
 

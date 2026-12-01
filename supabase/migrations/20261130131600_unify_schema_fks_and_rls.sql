@@ -350,17 +350,26 @@ BEGIN
   END IF;
 END $$;
 
--- Backfill Live Needle Types (7 rows from Storage needle_control_v1.json)
+-- Backfill Live Needle Types (5 active Groz-Beckert rows; deleted legacy/NM rows excluded)
 INSERT INTO public.needle_types (id, needle_system, needle_size, needle_ref, needle_point, stock, low_stock_qty)
 VALUES
-  (1794688760076, 'db 75 /09',    '9',              '11',  '11',   100, 200),
-  (1794690488686, 'qqqqqqq1',     '311',            '122', '1232', 122, 200),
-  (1795693007024, 'Groz-Beckert', '65/9',           '-',   '-',     24,  50),
-  (1795693041913, 'Groz-Beckert', '90/14',          '-',   '-',     32,  50),
-  (1795693059130, 'Groz-Beckert', '90/14 Chenille', '-',   '-',     77,  50),
-  (1795693075185, 'Groz-Beckert', '60/8',           '-',   '-',    118,  50),
-  (1795693094322, 'Groz-Beckert', '75/11',          '-',   '-',    231, 100)
+  (1795693007024, 'Groz-Beckert', '65/9',           '-', '-',  24,  50),
+  (1795693041913, 'Groz-Beckert', '90/14',          '-', '-',  32,  50),
+  (1795693059130, 'Groz-Beckert', '90/14 Chenille', '-', '-',  77,  50),
+  (1795693075185, 'Groz-Beckert', '60/8',           '-', '-', 118,  50),
+  (1795693094322, 'Groz-Beckert', '75/11',          '-', '-', 231, 100)
 ON CONFLICT (id) DO NOTHING;
+
+DELETE FROM public.needle_types
+WHERE id IN (
+  1795672840825,
+  1795672934520,
+  1795672966424,
+  1795673062600,
+  1795673119305,
+  1794688760076,
+  1794690488686
+);
 
 -- Backfill Live Needle Logs (excluding deleted test SWITCH rows) + auto-link FKs
 INSERT INTO public.needle_logs (
@@ -368,7 +377,7 @@ INSERT INTO public.needle_logs (
   needle_size, needle_type, log_time, traced, mc_number, sign_by, action_type
 )
 VALUES
-  (1794690727892, 1794690488686, '2026-11-14', '11231', 'EPF 3 - AAN Nuwanjith', 'Back Crest Embroidery', '311', 'qqqqqqq1', '02:41', 'Y', 'Machine 11', '', 'BROKEN')
+  (1794690727892, NULL, '2026-11-14', '11231', 'EPF 3 - AAN Nuwanjith', 'Back Crest Embroidery', '311', 'qqqqqqq1', '02:41', 'Y', 'Machine 11', '', 'BROKEN')
 ON CONFLICT (id) DO NOTHING;
 
 DELETE FROM public.needle_logs WHERE id IN (1794690547255, 1794690519583);

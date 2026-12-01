@@ -39,8 +39,64 @@ const STORAGE_LOGS_KEY = 'dinusha_needle_logs_v2';
 const STORAGE_CLN_DOCS_KEY = 'dinusha_needle_cln_docs_v1';
 const STORAGE_ADMIN_ADJUSTMENTS_KEY = 'dinusha_needle_admin_adjustments_v1';
 const STORAGE_SERIAL_COUNTERS_KEY = 'dinusha_needle_serial_counters_v1';
+const STORAGE_DELETED_IDS_KEY = 'dinusha_needle_deleted_ids_v1';
 
-const PURGED_LEGACY_LOG_IDS = new Set<number>([1794690547255, 1794690519583]);
+const PURGED_LEGACY_TYPE_IDS_ARR = [
+  1795672840825,
+  1795672934520,
+  1795672966424,
+  1795673062600,
+  1795673119305,
+  1794688760076,
+  1794690488686,
+];
+const PURGED_LEGACY_LOG_IDS_ARR = [1794690547255, 1794690519583];
+
+const PURGED_LEGACY_TYPE_IDS = new Set<number>(PURGED_LEGACY_TYPE_IDS_ARR);
+const PURGED_LEGACY_LOG_IDS = new Set<number>(PURGED_LEGACY_LOG_IDS_ARR);
+
+interface NeedleDeletedIdsStore {
+  types: number[];
+  logs: number[];
+  clnDocs: number[];
+}
+
+function readLocalNeedleDeletedIds(): NeedleDeletedIdsStore {
+  if (typeof window === 'undefined') {
+    return {
+      types: [...PURGED_LEGACY_TYPE_IDS_ARR],
+      logs: [...PURGED_LEGACY_LOG_IDS_ARR],
+      clnDocs: [],
+    };
+  }
+  try {
+    const raw = localStorage.getItem(STORAGE_DELETED_IDS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Partial<NeedleDeletedIdsStore>) : {};
+    return {
+      types: Array.from(
+        new Set<number>([
+          ...PURGED_LEGACY_TYPE_IDS_ARR,
+          ...((parsed.types || []).map(Number).filter(Number.isFinite)),
+        ])
+      ),
+      logs: Array.from(
+        new Set<number>([
+          ...PURGED_LEGACY_LOG_IDS_ARR,
+          ...((parsed.logs || []).map(Number).filter(Number.isFinite)),
+        ])
+      ),
+      clnDocs: Array.from(
+        new Set<number>((parsed.clnDocs || []).map(Number).filter(Number.isFinite))
+      ),
+    };
+  } catch {
+    return {
+      types: [...PURGED_LEGACY_TYPE_IDS_ARR],
+      logs: [...PURGED_LEGACY_LOG_IDS_ARR],
+      clnDocs: [],
+    };
+  }
+}
 
 const SERIAL_SERIES_DEFINITIONS: Array<{
   key: string;
@@ -286,25 +342,30 @@ export function NeedleManagement({
   useEffect(() => {
     if (externalSubTab) setSubTab(externalSubTab);
   }, [externalSubTab]);
+  const [deletedIds, setDeletedIds] = useState<NeedleDeletedIdsStore>(readLocalNeedleDeletedIds);
+
   const [needleTypes, setNeedleTypes] = useState<NeedleTypeItem[]>(() => {
     if (typeof window === 'undefined') return DEFAULT_NEEDLE_TYPES;
     try {
+      const delSet = new Set<number>(readLocalNeedleDeletedIds().types);
       const saved = localStorage.getItem(STORAGE_TYPES_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as Array<Partial<NeedleTypeItem>>;
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.map((n, idx) => ({
-            id: typeof n.id === 'number' ? n.id : Date.now() + idx,
-            system: String(n.system || ''),
-            size: String(n.size || ''),
-            ref: String(n.ref || '-'),
-            point: String(n.point || '-'),
-            stock: Math.max(0, Number(n.stock) || 0),
-            lowStockQty:
-              typeof n.lowStockQty === 'number' && Number.isFinite(n.lowStockQty) && n.lowStockQty >= 0
-                ? n.lowStockQty
-                : DEFAULT_LOW_STOCK_QTY,
-          }));
+          return parsed
+            .map((n, idx) => ({
+              id: typeof n.id === 'number' ? n.id : Date.now() + idx,
+              system: String(n.system || ''),
+              size: String(n.size || ''),
+              ref: String(n.ref || '-'),
+              point: String(n.point || '-'),
+              stock: Math.max(0, Number(n.stock) || 0),
+              lowStockQty:
+                typeof n.lowStockQty === 'number' && Number.isFinite(n.lowStockQty) && n.lowStockQty >= 0
+                  ? n.lowStockQty
+                  : DEFAULT_LOW_STOCK_QTY,
+            }))
+            .filter((n) => !delSet.has(n.id));
         }
       }
     } catch {
@@ -315,11 +376,12 @@ export function NeedleManagement({
   const [recordLogs, setRecordLogs] = useState<NeedleRecordLog[]>(() => {
     if (typeof window === 'undefined') return DEFAULT_RECORD_LOGS;
     try {
+      const delLogSet = new Set<number>(readLocalNeedleDeletedIds().logs);
       const saved = localStorage.getItem(STORAGE_LOGS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as NeedleRecordLog[];
         if (Array.isArray(parsed)) {
-          return parsed.filter((r) => !PURGED_LEGACY_LOG_IDS.has(Number(r.id)));
+          return parsed.filter((r) => !delLogSet.has(Number(r.id)));
         }
       }
     } catch {
@@ -484,31 +546,79 @@ export function NeedleManagement({
     fetchNeedleCloudAction()
       .then((res) => {
         if (!active || !res.success || !res.cloudReady || !res.data) return;
-        const cTypes = (res.data.types || []) as NeedleTypeItem[];
-        const cLogs = ((res.data.logs || []) as NeedleRecordLog[]).filter(
-          (l) => !PURGED_LEGACY_LOG_IDS.has(Number(l.id))
+        const localDel = readLocalNeedleDeletedIds();
+        const mergedDelTypes = Array.from(
+          new Set<number>([
+            ...PURGED_LEGACY_TYPE_IDS_ARR,
+            ...localDel.types,
+            ...((res.data.deletedTypeIds || []).map(Number).filter(Number.isFinite)),
+          ])
         );
-        const cCln = (res.data.clnDocs || []) as ClnSavedDoc[];
+        const mergedDelLogs = Array.from(
+          new Set<number>([
+            ...PURGED_LEGACY_LOG_IDS_ARR,
+            ...localDel.logs,
+            ...((res.data.deletedLogIds || []).map(Number).filter(Number.isFinite)),
+          ])
+        );
+        const mergedDelCln = Array.from(
+          new Set<number>([
+            ...localDel.clnDocs,
+            ...((res.data.deletedClnIds || []).map(Number).filter(Number.isFinite)),
+          ])
+        );
+
+        const delTypeSet = new Set<number>(mergedDelTypes);
+        const delLogSet = new Set<number>(mergedDelLogs);
+        const delClnSet = new Set<number>(mergedDelCln);
+
+        const cTypes = ((res.data.types || []) as NeedleTypeItem[]).filter(
+          (t) => !delTypeSet.has(Number(t.id))
+        );
+        const cLogs = ((res.data.logs || []) as NeedleRecordLog[]).filter(
+          (l) => !delLogSet.has(Number(l.id))
+        );
+        const cCln = ((res.data.clnDocs || []) as ClnSavedDoc[]).filter(
+          (d) => !delClnSet.has(Number(d.id))
+        );
         const cAdj = (res.data.adjustments || []) as NeedleStockAdjustmentLog[];
         const cSerials = res.data.serialCounters;
 
-        const mergeArr = <T extends { id: number }>(cloudArr: T[], locArr: T[]): T[] => {
+        const mergeArr = <T extends { id: number }>(
+          cloudArr: T[],
+          locArr: T[],
+          delSet: Set<number>
+        ): T[] => {
           const map = new Map<number, T>();
-          cloudArr.forEach((x) => map.set(x.id, x));
+          cloudArr.forEach((x) => {
+            if (!delSet.has(Number(x.id))) map.set(x.id, x);
+          });
           locArr.forEach((x) => {
-            if (!map.has(x.id)) map.set(x.id, x);
+            if (!delSet.has(Number(x.id)) && !map.has(x.id)) map.set(x.id, x);
           });
           return Array.from(map.values());
         };
 
-        setNeedleTypes((prev) => mergeArr(cTypes, prev));
+        setDeletedIds({
+          types: mergedDelTypes,
+          logs: mergedDelLogs,
+          clnDocs: mergedDelCln,
+        });
+        setNeedleTypes((prev) => mergeArr(cTypes, prev, delTypeSet));
         setRecordLogs((prev) =>
-          mergeArr(cLogs, prev.filter((l) => !PURGED_LEGACY_LOG_IDS.has(Number(l.id)))).sort(
-            (a, b) => b.id - a.id
-          )
+          mergeArr(cLogs, prev, delLogSet).sort((a, b) => b.id - a.id)
         );
-        setSavedClnDocs((prev) => mergeArr(cCln, prev).sort((a, b) => b.id - a.id));
-        setAdminAdjustments((prev) => mergeArr(cAdj, prev).sort((a, b) => b.id - a.id));
+        setSavedClnDocs((prev) =>
+          mergeArr(cCln, prev, delClnSet).sort((a, b) => b.id - a.id)
+        );
+        setAdminAdjustments((prev) => {
+          const map = new Map<number, NeedleStockAdjustmentLog>();
+          cAdj.forEach((x) => map.set(x.id, x));
+          prev.forEach((x) => {
+            if (!map.has(x.id)) map.set(x.id, x);
+          });
+          return Array.from(map.values()).sort((a, b) => b.id - a.id);
+        });
         if (cSerials && typeof cSerials === 'object' && Object.keys(cSerials).length > 0) {
           setSerialCounters((prev) => {
             const next = { ...DEFAULT_SERIAL_COUNTERS, ...prev };
@@ -535,6 +645,7 @@ export function NeedleManagement({
       localStorage.setItem(STORAGE_LOGS_KEY, JSON.stringify(recordLogs));
       localStorage.setItem(STORAGE_CLN_DOCS_KEY, JSON.stringify(savedClnDocs));
       localStorage.setItem(STORAGE_SERIAL_COUNTERS_KEY, JSON.stringify(serialCounters));
+      localStorage.setItem(STORAGE_DELETED_IDS_KEY, JSON.stringify(deletedIds));
     } catch {
       // Ignore storage errors
     }
@@ -545,9 +656,20 @@ export function NeedleManagement({
         clnDocs: savedClnDocs,
         adjustments: adminAdjustments,
         serialCounters,
+        deletedTypeIds: deletedIds.types,
+        deletedLogIds: deletedIds.logs,
+        deletedClnIds: deletedIds.clnDocs,
       }).catch(() => {});
     }
-  }, [needleTypes, recordLogs, savedClnDocs, adminAdjustments, serialCounters, needleCloudSynced]);
+  }, [
+    needleTypes,
+    recordLogs,
+    savedClnDocs,
+    adminAdjustments,
+    serialCounters,
+    deletedIds,
+    needleCloudSynced,
+  ]);
 
   const lowStockItems = useMemo(
     () => needleTypes.filter((n) => n.stock <= getLowStockThreshold(n)),
@@ -692,11 +814,33 @@ export function NeedleManagement({
   };
 
   const handleDeleteNeedleType = (n: NeedleTypeItem) => {
-    setNeedleTypes((prev) => prev.filter((item) => item.id !== n.id));
+    const nextTypes = needleTypes.filter((item) => item.id !== n.id);
+    const nextDeletedTypes = Array.from(new Set<number>([...deletedIds.types, n.id]));
+    const nextDeleted = { ...deletedIds, types: nextDeletedTypes };
+    setDeletedIds(nextDeleted);
+    setNeedleTypes(nextTypes);
+    try {
+      localStorage.setItem(STORAGE_TYPES_KEY, JSON.stringify(nextTypes));
+      localStorage.setItem(STORAGE_DELETED_IDS_KEY, JSON.stringify(nextDeleted));
+    } catch {
+      // Ignore storage errors
+    }
+    saveNeedleCloudAction({
+      types: nextTypes,
+      logs: recordLogs,
+      clnDocs: savedClnDocs,
+      adjustments: adminAdjustments,
+      serialCounters,
+      deletedTypeIds: nextDeleted.types,
+      deletedLogIds: nextDeleted.logs,
+      deletedClnIds: nextDeleted.clnDocs,
+    }).catch(() => {});
+
     if (restockNeedleId === n.id) setRestockNeedleId(0);
     if (switchCarriedId === n.id) setSwitchCarriedId(0);
     if (switchRequestedId === n.id) setSwitchRequestedId(0);
     if (brokenNeedleId === n.id) setBrokenNeedleId(0);
+    if (bluntNeedleId === n.id) setBluntNeedleId(0);
     setConfirmDeleteId(null);
     showSuccess(`Removed needle specification ${n.system} (${n.size}).`);
   };
@@ -1175,7 +1319,27 @@ export function NeedleManagement({
   };
 
   const handleDeleteRecordLog = (logId: number) => {
-    setRecordLogs((prev) => prev.filter((r) => r.id !== logId));
+    const nextLogs = recordLogs.filter((r) => r.id !== logId);
+    const nextDeletedLogs = Array.from(new Set<number>([...deletedIds.logs, logId]));
+    const nextDeleted = { ...deletedIds, logs: nextDeletedLogs };
+    setDeletedIds(nextDeleted);
+    setRecordLogs(nextLogs);
+    try {
+      localStorage.setItem(STORAGE_LOGS_KEY, JSON.stringify(nextLogs));
+      localStorage.setItem(STORAGE_DELETED_IDS_KEY, JSON.stringify(nextDeleted));
+    } catch {
+      // Ignore storage errors
+    }
+    saveNeedleCloudAction({
+      types: needleTypes,
+      logs: nextLogs,
+      clnDocs: savedClnDocs,
+      adjustments: adminAdjustments,
+      serialCounters,
+      deletedTypeIds: nextDeleted.types,
+      deletedLogIds: nextDeleted.logs,
+      deletedClnIds: nextDeleted.clnDocs,
+    }).catch(() => {});
     setConfirmDeleteLogId(null);
     showSuccess('Deleted needle record entry.');
   };
@@ -1555,7 +1719,27 @@ export function NeedleManagement({
   };
 
   const handleDeleteClnDoc = (doc: ClnSavedDoc) => {
-    setSavedClnDocs((prev) => prev.filter((d) => d.id !== doc.id));
+    const nextCln = savedClnDocs.filter((d) => d.id !== doc.id);
+    const nextDeletedCln = Array.from(new Set<number>([...deletedIds.clnDocs, doc.id]));
+    const nextDeleted = { ...deletedIds, clnDocs: nextDeletedCln };
+    setDeletedIds(nextDeleted);
+    setSavedClnDocs(nextCln);
+    try {
+      localStorage.setItem(STORAGE_CLN_DOCS_KEY, JSON.stringify(nextCln));
+      localStorage.setItem(STORAGE_DELETED_IDS_KEY, JSON.stringify(nextDeleted));
+    } catch {
+      // Ignore storage errors
+    }
+    saveNeedleCloudAction({
+      types: needleTypes,
+      logs: recordLogs,
+      clnDocs: nextCln,
+      adjustments: adminAdjustments,
+      serialCounters,
+      deletedTypeIds: nextDeleted.types,
+      deletedLogIds: nextDeleted.logs,
+      deletedClnIds: nextDeleted.clnDocs,
+    }).catch(() => {});
     if (editingClnDocId === doc.id) {
       setEditingClnDocId(null);
     }

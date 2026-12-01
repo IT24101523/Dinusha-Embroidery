@@ -7,9 +7,22 @@ import { readCloudLedger, writeCloudLedger } from '@/lib/supabase/cloud-kv';
 const INVENTORY_CLOUD_KEY = 'normal_inventory_v1';
 const NEEDLE_CLOUD_KEY = 'needle_control_v1';
 
+const PURGED_NEEDLE_TYPE_IDS = [
+  1795672840825,
+  1795672934520,
+  1795672966424,
+  1795673062600,
+  1795673119305,
+  1794688760076,
+  1794690488686,
+];
+const PURGED_NEEDLE_LOG_IDS = [1794690547255, 1794690519583];
+
 export interface CloudInventoryPayload {
   items: unknown[];
   logs: unknown[];
+  deletedItemIds?: number[];
+  deletedLogIds?: number[];
 }
 
 export interface CloudNeedlePayload {
@@ -18,6 +31,9 @@ export interface CloudNeedlePayload {
   clnDocs: unknown[];
   adjustments: unknown[];
   serialCounters?: Record<string, number>;
+  deletedTypeIds?: number[];
+  deletedLogIds?: number[];
+  deletedClnIds?: number[];
 }
 
 type AnyRec = Record<string, unknown>;
@@ -30,62 +46,98 @@ export async function fetchInventoryCloudAction(): Promise<{
   const session = await checkErpSessionAction();
   if (!session.authenticated) return { success: false, cloudReady: false };
 
-  const [itemsRes, logsRes] = await Promise.all([
+  const [itemsRes, logsRes, ledgerRes] = await Promise.all([
     supabaseAdmin.from('normal_inventory_items').select('*').order('id', { ascending: true }),
     supabaseAdmin.from('normal_inventory_logs').select('*').order('id', { ascending: false }),
-  ]);
-
-  if (!itemsRes.error && !logsRes.error) {
-    const items = (itemsRes.data || []).map((r: AnyRec) => ({
-      id: Number(r.id),
-      category: String(r.category || ''),
-      itemName: String(r.item_name || ''),
-      codeOrColor: String(r.code_or_color || ''),
-      specOrSize: String(r.spec_or_size || ''),
-      unit: String(r.unit || 'Rolls'),
-      stock: Number(r.stock) || 0,
-      lowStockThreshold: Number(r.low_stock_threshold) || 5,
-    }));
-
-    const logs = (logsRes.data || []).map((r: AnyRec) => ({
-      id: Number(r.id),
-      date: String(r.log_date || ''),
-      time: String(r.log_time || ''),
-      itemId: Number(r.item_id),
-      category: String(r.category || ''),
-      itemName: String(r.item_name || ''),
-      codeOrColor: String(r.code_or_color || ''),
-      specOrSize: String(r.spec_or_size || ''),
-      unit: String(r.unit || 'Rolls'),
-      movementType: String(r.movement_type || 'ISSUED'),
-      qty: Number(r.qty) || 0,
-      balanceAfter: Number(r.balance_after) || 0,
-      epfOrPerson: String(r.epf_or_person || ''),
-      machineOrSection: String(r.machine_or_section || ''),
-      styleNo: String(r.style_no || ''),
-      remarks: String(r.remarks || ''),
-    }));
-
-    if (items.length > 0 || logs.length > 0) {
-      return { success: true, cloudReady: true, data: { items, logs } };
-    }
-
-    // If tables exist but are empty, check Storage ledger once so zero existing data is missed
-    const fallback = await readCloudLedger<CloudInventoryPayload>(INVENTORY_CLOUD_KEY, {
+    readCloudLedger<CloudInventoryPayload>(INVENTORY_CLOUD_KEY, {
       items: [],
       logs: [],
-    });
-    return { success: true, cloudReady: true, data: fallback.data };
+      deletedItemIds: [],
+      deletedLogIds: [],
+    }),
+  ]);
+
+  const deletedItemIds = Array.isArray(ledgerRes.data.deletedItemIds)
+    ? ledgerRes.data.deletedItemIds.map(Number).filter(Number.isFinite)
+    : [];
+  const deletedLogIds = Array.isArray(ledgerRes.data.deletedLogIds)
+    ? ledgerRes.data.deletedLogIds.map(Number).filter(Number.isFinite)
+    : [];
+  const delItemSet = new Set<number>(deletedItemIds);
+  const delLogSet = new Set<number>(deletedLogIds);
+
+  if (!itemsRes.error && !logsRes.error) {
+    const items = (itemsRes.data || [])
+      .filter((r: AnyRec) => !delItemSet.has(Number(r.id)))
+      .map((r: AnyRec) => ({
+        id: Number(r.id),
+        category: String(r.category || ''),
+        itemName: String(r.item_name || ''),
+        codeOrColor: String(r.code_or_color || ''),
+        specOrSize: String(r.spec_or_size || ''),
+        unit: String(r.unit || 'Rolls'),
+        stock: Number(r.stock) || 0,
+        lowStockThreshold: Number(r.low_stock_threshold) || 5,
+      }));
+
+    const logs = (logsRes.data || [])
+      .filter((r: AnyRec) => !delLogSet.has(Number(r.id)))
+      .map((r: AnyRec) => ({
+        id: Number(r.id),
+        date: String(r.log_date || ''),
+        time: String(r.log_time || ''),
+        itemId: Number(r.item_id),
+        category: String(r.category || ''),
+        itemName: String(r.item_name || ''),
+        codeOrColor: String(r.code_or_color || ''),
+        specOrSize: String(r.spec_or_size || ''),
+        unit: String(r.unit || 'Rolls'),
+        movementType: String(r.movement_type || 'ISSUED'),
+        qty: Number(r.qty) || 0,
+        balanceAfter: Number(r.balance_after) || 0,
+        epfOrPerson: String(r.epf_or_person || ''),
+        machineOrSection: String(r.machine_or_section || ''),
+        styleNo: String(r.style_no || ''),
+        remarks: String(r.remarks || ''),
+      }));
+
+    if (items.length > 0 || logs.length > 0 || deletedItemIds.length > 0) {
+      return {
+        success: true,
+        cloudReady: true,
+        data: { items, logs, deletedItemIds, deletedLogIds },
+      };
+    }
+
+    return {
+      success: true,
+      cloudReady: true,
+      data: {
+        items: (ledgerRes.data.items || []).filter(
+          (x) => !delItemSet.has(Number((x as AnyRec)?.id))
+        ),
+        logs: (ledgerRes.data.logs || []).filter(
+          (x) => !delLogSet.has(Number((x as AnyRec)?.id))
+        ),
+        deletedItemIds,
+        deletedLogIds,
+      },
+    };
   }
 
-  const res = await readCloudLedger<CloudInventoryPayload>(INVENTORY_CLOUD_KEY, {
-    items: [],
-    logs: [],
-  });
   return {
     success: true,
-    cloudReady: res.cloudReady,
-    data: res.data,
+    cloudReady: ledgerRes.cloudReady,
+    data: {
+      items: (ledgerRes.data.items || []).filter(
+        (x) => !delItemSet.has(Number((x as AnyRec)?.id))
+      ),
+      logs: (ledgerRes.data.logs || []).filter(
+        (x) => !delLogSet.has(Number((x as AnyRec)?.id))
+      ),
+      deletedItemIds,
+      deletedLogIds,
+    },
   };
 }
 
@@ -95,11 +147,42 @@ export async function saveInventoryCloudAction(payload: CloudInventoryPayload): 
   const session = await checkErpSessionAction();
   if (!session.authenticated) return { success: false };
 
-  // Keep Storage JSON mirror as backup
-  const mirrorOk = await writeCloudLedger(INVENTORY_CLOUD_KEY, payload);
+  const existingLedger = await readCloudLedger<CloudInventoryPayload>(INVENTORY_CLOUD_KEY, {
+    items: [],
+    logs: [],
+    deletedItemIds: [],
+    deletedLogIds: [],
+  });
 
-  const items = Array.isArray(payload.items) ? (payload.items as AnyRec[]) : [];
-  const logs = Array.isArray(payload.logs) ? (payload.logs as AnyRec[]) : [];
+  const mergedDeletedItems = Array.from(
+    new Set<number>([
+      ...((existingLedger.data.deletedItemIds || []).map(Number).filter(Number.isFinite)),
+      ...((payload.deletedItemIds || []).map(Number).filter(Number.isFinite)),
+    ])
+  );
+  const mergedDeletedLogs = Array.from(
+    new Set<number>([
+      ...((existingLedger.data.deletedLogIds || []).map(Number).filter(Number.isFinite)),
+      ...((payload.deletedLogIds || []).map(Number).filter(Number.isFinite)),
+    ])
+  );
+  const delItemSet = new Set<number>(mergedDeletedItems);
+  const delLogSet = new Set<number>(mergedDeletedLogs);
+
+  const items = (Array.isArray(payload.items) ? (payload.items as AnyRec[]) : []).filter(
+    (it) => !delItemSet.has(Number(it.id))
+  );
+  const logs = (Array.isArray(payload.logs) ? (payload.logs as AnyRec[]) : []).filter(
+    (lg) => !delLogSet.has(Number(lg.id))
+  );
+
+  // Keep Storage JSON mirror as backup with authoritative tombstones
+  const mirrorOk = await writeCloudLedger(INVENTORY_CLOUD_KEY, {
+    items,
+    logs,
+    deletedItemIds: mergedDeletedItems,
+    deletedLogIds: mergedDeletedLogs,
+  });
 
   const itemRows = items
     .filter((it) => Number.isFinite(Number(it.id)))
@@ -171,13 +254,41 @@ export async function fetchNeedleCloudAction(): Promise<{
   const session = await checkErpSessionAction();
   if (!session.authenticated) return { success: false, cloudReady: false };
 
-  const [typesRes, logsRes, clnRes, adjRes, serialRes] = await Promise.all([
+  const [typesRes, logsRes, clnRes, adjRes, serialRes, ledgerRes] = await Promise.all([
     supabaseAdmin.from('needle_types').select('*').order('id', { ascending: true }),
     supabaseAdmin.from('needle_logs').select('*').order('id', { ascending: false }),
     supabaseAdmin.from('needle_cln_docs').select('*').order('id', { ascending: false }),
     supabaseAdmin.from('needle_stock_adjustments').select('*').order('id', { ascending: false }),
     supabaseAdmin.from('needle_serial_counters').select('*'),
+    readCloudLedger<CloudNeedlePayload>(NEEDLE_CLOUD_KEY, {
+      types: [],
+      logs: [],
+      clnDocs: [],
+      adjustments: [],
+      deletedTypeIds: PURGED_NEEDLE_TYPE_IDS,
+      deletedLogIds: PURGED_NEEDLE_LOG_IDS,
+      deletedClnIds: [],
+    }),
   ]);
+
+  const deletedTypeIds = Array.from(
+    new Set<number>([
+      ...PURGED_NEEDLE_TYPE_IDS,
+      ...((ledgerRes.data.deletedTypeIds || []).map(Number).filter(Number.isFinite)),
+    ])
+  );
+  const deletedLogIds = Array.from(
+    new Set<number>([
+      ...PURGED_NEEDLE_LOG_IDS,
+      ...((ledgerRes.data.deletedLogIds || []).map(Number).filter(Number.isFinite)),
+    ])
+  );
+  const deletedClnIds = Array.from(
+    new Set<number>((ledgerRes.data.deletedClnIds || []).map(Number).filter(Number.isFinite))
+  );
+  const delTypeSet = new Set<number>(deletedTypeIds);
+  const delLogSet = new Set<number>(deletedLogIds);
+  const delClnSet = new Set<number>(deletedClnIds);
 
   const hasUnifiedSchema =
     !typesRes.error &&
@@ -186,7 +297,12 @@ export async function fetchNeedleCloudAction(): Promise<{
 
   if (hasUnifiedSchema) {
     const types = (typesRes.data || [])
-      .filter((r: AnyRec) => Number.isFinite(Number(r.id)) && 'needle_system' in r)
+      .filter(
+        (r: AnyRec) =>
+          Number.isFinite(Number(r.id)) &&
+          'needle_system' in r &&
+          !delTypeSet.has(Number(r.id))
+      )
       .map((r: AnyRec) => ({
         id: Number(r.id),
         system: String(r.needle_system || ''),
@@ -198,12 +314,7 @@ export async function fetchNeedleCloudAction(): Promise<{
       }));
 
     const logs = (logsRes.data || [])
-      .filter(
-        (r: AnyRec) =>
-          Number.isFinite(Number(r.id)) &&
-          Number(r.id) !== 1794690547255 &&
-          Number(r.id) !== 1794690519583
-      )
+      .filter((r: AnyRec) => Number.isFinite(Number(r.id)) && !delLogSet.has(Number(r.id)))
       .map((r: AnyRec) => ({
         id: Number(r.id),
         serialNo:
@@ -227,9 +338,9 @@ export async function fetchNeedleCloudAction(): Promise<{
       }));
 
     const clnDocs = !clnRes.error
-      ? (clnRes.data || []).map((r: AnyRec) =>
-          r.payload && typeof r.payload === 'object' ? r.payload : r
-        )
+      ? (clnRes.data || [])
+          .filter((r: AnyRec) => !delClnSet.has(Number(r.id)))
+          .map((r: AnyRec) => (r.payload && typeof r.payload === 'object' ? r.payload : r))
       : [];
 
     const adjustments = !adjRes.error
@@ -246,7 +357,9 @@ export async function fetchNeedleCloudAction(): Promise<{
         }))
       : [];
 
-    const serialCounters: Record<string, number> = {};
+    const serialCounters: Record<string, number> = {
+      ...(ledgerRes.data.serialCounters || {}),
+    };
     if (!serialRes.error && Array.isArray(serialRes.data)) {
       for (const s of serialRes.data as AnyRec[]) {
         if (s.series_key) {
@@ -259,21 +372,39 @@ export async function fetchNeedleCloudAction(): Promise<{
       return {
         success: true,
         cloudReady: true,
-        data: { types, logs, clnDocs, adjustments, serialCounters },
+        data: {
+          types,
+          logs,
+          clnDocs,
+          adjustments,
+          serialCounters,
+          deletedTypeIds,
+          deletedLogIds,
+          deletedClnIds,
+        },
       };
     }
   }
 
-  const res = await readCloudLedger<CloudNeedlePayload>(NEEDLE_CLOUD_KEY, {
-    types: [],
-    logs: [],
-    clnDocs: [],
-    adjustments: [],
-  });
   return {
     success: true,
-    cloudReady: res.cloudReady,
-    data: res.data,
+    cloudReady: ledgerRes.cloudReady,
+    data: {
+      types: (ledgerRes.data.types || []).filter(
+        (x) => !delTypeSet.has(Number((x as AnyRec)?.id))
+      ),
+      logs: (ledgerRes.data.logs || []).filter(
+        (x) => !delLogSet.has(Number((x as AnyRec)?.id))
+      ),
+      clnDocs: (ledgerRes.data.clnDocs || []).filter(
+        (x) => !delClnSet.has(Number((x as AnyRec)?.id))
+      ),
+      adjustments: ledgerRes.data.adjustments || [],
+      serialCounters: ledgerRes.data.serialCounters,
+      deletedTypeIds,
+      deletedLogIds,
+      deletedClnIds,
+    },
   };
 }
 
@@ -283,13 +414,63 @@ export async function saveNeedleCloudAction(payload: CloudNeedlePayload): Promis
   const session = await checkErpSessionAction();
   if (!session.authenticated) return { success: false };
 
-  // Keep Storage JSON mirror as backup
-  const mirrorOk = await writeCloudLedger(NEEDLE_CLOUD_KEY, payload);
+  const existingLedger = await readCloudLedger<CloudNeedlePayload>(NEEDLE_CLOUD_KEY, {
+    types: [],
+    logs: [],
+    clnDocs: [],
+    adjustments: [],
+    deletedTypeIds: PURGED_NEEDLE_TYPE_IDS,
+    deletedLogIds: PURGED_NEEDLE_LOG_IDS,
+    deletedClnIds: [],
+  });
 
-  const types = Array.isArray(payload.types) ? (payload.types as AnyRec[]) : [];
-  const logs = Array.isArray(payload.logs) ? (payload.logs as AnyRec[]) : [];
-  const clnDocs = Array.isArray(payload.clnDocs) ? (payload.clnDocs as AnyRec[]) : [];
+  const mergedDeletedTypes = Array.from(
+    new Set<number>([
+      ...PURGED_NEEDLE_TYPE_IDS,
+      ...((existingLedger.data.deletedTypeIds || []).map(Number).filter(Number.isFinite)),
+      ...((payload.deletedTypeIds || []).map(Number).filter(Number.isFinite)),
+    ])
+  );
+  const mergedDeletedLogs = Array.from(
+    new Set<number>([
+      ...PURGED_NEEDLE_LOG_IDS,
+      ...((existingLedger.data.deletedLogIds || []).map(Number).filter(Number.isFinite)),
+      ...((payload.deletedLogIds || []).map(Number).filter(Number.isFinite)),
+    ])
+  );
+  const mergedDeletedCln = Array.from(
+    new Set<number>([
+      ...((existingLedger.data.deletedClnIds || []).map(Number).filter(Number.isFinite)),
+      ...((payload.deletedClnIds || []).map(Number).filter(Number.isFinite)),
+    ])
+  );
+
+  const delTypeSet = new Set<number>(mergedDeletedTypes);
+  const delLogSet = new Set<number>(mergedDeletedLogs);
+  const delClnSet = new Set<number>(mergedDeletedCln);
+
+  const types = (Array.isArray(payload.types) ? (payload.types as AnyRec[]) : []).filter(
+    (t) => !delTypeSet.has(Number(t.id))
+  );
+  const logs = (Array.isArray(payload.logs) ? (payload.logs as AnyRec[]) : []).filter(
+    (lg) => !delLogSet.has(Number(lg.id))
+  );
+  const clnDocs = (Array.isArray(payload.clnDocs) ? (payload.clnDocs as AnyRec[]) : []).filter(
+    (d) => !delClnSet.has(Number(d.id))
+  );
   const adjustments = Array.isArray(payload.adjustments) ? (payload.adjustments as AnyRec[]) : [];
+
+  // Keep Storage JSON mirror as backup with authoritative tombstones
+  const mirrorOk = await writeCloudLedger(NEEDLE_CLOUD_KEY, {
+    types,
+    logs,
+    clnDocs,
+    adjustments,
+    serialCounters: payload.serialCounters || existingLedger.data.serialCounters,
+    deletedTypeIds: mergedDeletedTypes,
+    deletedLogIds: mergedDeletedLogs,
+    deletedClnIds: mergedDeletedCln,
+  });
 
   const typeRows = types
     .filter((t) => Number.isFinite(Number(t.id)))
