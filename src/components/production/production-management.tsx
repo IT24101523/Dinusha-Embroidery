@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useRef, useId } from 'react';
-import { EmployeeEntity } from '@/modules/payroll/domain/entities';
+import { EmployeeEntity, isNonEpfEmployee } from '@/modules/payroll/domain/entities';
 import {
   ClientCompanyEntity,
   EmbroideryTypeOption,
@@ -349,15 +349,40 @@ export function ProductionManagement({
     [employees]
   );
 
-  const machineOperatorEmployees = useMemo(
-    () =>
-      activeEmployees.filter((e) =>
-        /operator|ඔපරේටර්/i.test(String(e.role || ''))
-      ),
-    [activeEmployees]
-  );
+  const formatProductionStaffLabel = (emp: EmployeeEntity): string =>
+    isNonEpfEmployee(emp)
+      ? `Non-EPF - ${emp.fullName}`
+      : `EPF #${emp.epfNo} - ${emp.fullName}`;
 
-  // Validate and resolve an operator/helper label against real active employees from Employee Registry
+  const productionFloorEmployees = useMemo(() => {
+    return activeEmployees
+      .filter((e) => {
+        const roleText = String(e.role || '').trim();
+        if (
+          /checker|checking|quality|qc|trimmer|packing|hr|admin|account|clerk|office|driver|security|cleaner|maintenance|store|පරීක්ෂක|තත්ත්ව/i.test(
+            roleText
+          )
+        ) {
+          return false;
+        }
+        return (
+          /operator|helper|embroidery|production|supervisor|machine|ඔපරේටර්|හෙල්පර්|නිෂ්පාදන/i.test(
+            roleText
+          ) ||
+          /නිෂ්පාදන|production|embroidery/i.test(String(e.department || ''))
+        );
+      })
+      .sort((a, b) => {
+        const aNon = isNonEpfEmployee(a) ? 1 : 0;
+        const bNon = isNonEpfEmployee(b) ? 1 : 0;
+        if (aNon !== bNon) return aNon - bNon;
+        return (a.epfNo || 0) - (b.epfNo || 0);
+      });
+  }, [activeEmployees]);
+
+  const machineOperatorEmployees = productionFloorEmployees;
+
+  // Validate and resolve an operator/helper label against real active production staff (excluding checkers)
   const resolveRealEmployeeLabel = (rawName: string | undefined | null): string => {
     if (!rawName) return '';
     const trimmed = rawName.trim();
@@ -365,13 +390,15 @@ export function ProductionManagement({
       return '';
     }
     const lower = trimmed.toLowerCase();
-    for (const emp of activeEmployees) {
-      const label = `EPF #${emp.epfNo} - ${emp.fullName}`;
+    for (const emp of productionFloorEmployees) {
+      const canonical = formatProductionStaffLabel(emp);
+      const legacyEpfLabel = `epf #${emp.epfNo} - ${emp.fullName}`.toLowerCase();
       if (
-        label.toLowerCase() === lower ||
+        canonical.toLowerCase() === lower ||
+        legacyEpfLabel === lower ||
         emp.fullName.trim().toLowerCase() === lower
       ) {
-        return label;
+        return canonical;
       }
     }
     return '';
@@ -3493,7 +3520,7 @@ export function ProductionManagement({
                         : `⚠️ -- Assign Operator to ${planMachineName || 'Machine'} --`}
                     </option>
                     {machineOperatorEmployees.map((emp) => {
-                      const label = `EPF #${emp.epfNo} - ${emp.fullName}`;
+                      const label = formatProductionStaffLabel(emp);
                       const selectedMac = machines.find((m) => m.name === planMachineName);
                       const otherMac = findMachineWithEmployee(
                         label,
@@ -3536,8 +3563,8 @@ export function ProductionManagement({
                     className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-semibold outline-none focus:border-persian-500"
                   >
                     <option value="None">None</option>
-                    {activeEmployees.map((emp) => {
-                      const label = `EPF #${emp.epfNo} - ${emp.fullName}`;
+                    {productionFloorEmployees.map((emp) => {
+                      const label = formatProductionStaffLabel(emp);
                       const selectedMac = machines.find((m) => m.name === planMachineName);
                       const otherMac = findMachineWithEmployee(
                         label,
@@ -4028,7 +4055,7 @@ export function ProductionManagement({
                                 >
                                   <option value="">⚠️ Assign Operator</option>
                                   {machineOperatorEmployees.map((emp) => {
-                                    const label = `EPF #${emp.epfNo} - ${emp.fullName}`;
+                                    const label = formatProductionStaffLabel(emp);
                                     const otherMac = findMachineWithEmployee(
                                       label,
                                       mac.id,
@@ -4065,8 +4092,8 @@ export function ProductionManagement({
                                   className="w-full rounded px-1.5 py-1 text-[10px] font-semibold bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-slate-700 outline-none cursor-pointer truncate"
                                 >
                                   <option value="None">Help: None</option>
-                                  {activeEmployees.map((emp) => {
-                                    const label = `EPF #${emp.epfNo} - ${emp.fullName}`;
+                                  {productionFloorEmployees.map((emp) => {
+                                    const label = formatProductionStaffLabel(emp);
                                     const otherMac = findMachineWithEmployee(
                                       label,
                                       mac.id,
@@ -7079,7 +7106,7 @@ export function ProductionManagement({
                   >
                     <option value="">-- ⚠️ Assign Operator --</option>
                     {machineOperatorEmployees.map((emp) => {
-                      const label = `EPF #${emp.epfNo} - ${emp.fullName}`;
+                      const label = formatProductionStaffLabel(emp);
                       const targetMac = machines.find(
                         (m) => m.name === (modalMachineName || editingBlock.machineName)
                       );
@@ -7117,8 +7144,8 @@ export function ProductionManagement({
                     className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-semibold"
                   >
                     <option value="None">None</option>
-                    {activeEmployees.map((emp) => {
-                      const label = `EPF #${emp.epfNo} - ${emp.fullName}`;
+                    {productionFloorEmployees.map((emp) => {
+                      const label = formatProductionStaffLabel(emp);
                       const targetMac = machines.find(
                         (m) => m.name === (modalMachineName || editingBlock.machineName)
                       );
