@@ -1,11 +1,63 @@
 'use client';
 
 import React, { useState } from 'react';
+import { StyleMasterEntity } from '@/actions/production';
 import {
   StyleBundleEntity,
   StyleDespatchEntity,
 } from '@/actions/style-in-out';
+import {
+  StyleSetSummary,
+  computeDespatchGroupSetSummaries,
+  computeStyleSetSummary,
+  findStyleForBundle,
+  matchBundleToStyle,
+} from './style-set-utils';
 import { Printer, X, FileText, ShieldCheck, ClipboardCheck, BarChart3 } from 'lucide-react';
+
+function PrintableMissingPartsTable({
+  items,
+  compact = false,
+}: {
+  items: StyleSetSummary['incompleteSentBySize'];
+  compact?: boolean;
+}) {
+  const padClass = compact ? 'px-1.5 py-0.5' : 'px-2 py-1';
+  const textClass = compact ? 'text-[10px]' : 'text-[11px]';
+
+  return (
+    <table className={`w-full border-collapse border border-black ${textClass} bg-white`}>
+      <thead>
+        <tr className="bg-slate-100">
+          <th className={`border border-black ${padClass} text-left font-black`}>Size</th>
+          <th className={`border border-black ${padClass} text-center font-black`}>
+            Complete / Sent
+          </th>
+          <th className={`border border-black ${padClass} text-center font-black`}>Short Sets</th>
+          <th className={`border border-black ${padClass} text-left font-black`}>
+            Missing Parts (Qty)
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {items.map((szItem) => (
+          <tr key={szItem.size}>
+            <td className={`border border-black ${padClass} font-mono font-bold`}>{szItem.size}</td>
+            <td className={`border border-black ${padClass} text-center font-mono`}>
+              {szItem.completeSets}/{szItem.startedSets}
+            </td>
+            <td className={`border border-black ${padClass} text-center font-mono font-black`}>
+              -{szItem.incompleteSets}
+            </td>
+            <td className={`border border-black ${padClass} font-bold`}>
+              {szItem.missingParts.map((mp) => `${mp.partName} (-${mp.missingQty})`).join(', ')}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
 
 export type PrintDocKind =
   | 'despatchNote'
@@ -25,12 +77,16 @@ export interface StyleReconciliationSummaryData {
   totalReadyQty: number;
   totalEd: number;
   totalMd: number;
+  setSummary?: StyleSetSummary;
   sizeRows: Array<{
     size: string;
     orderQty: number;
     inQty: number;
     variance: number; // positive = EXTRA, negative = SHORT/PENDING
     outQty: number;
+    startedOutSets?: number;
+    incompleteOutSets?: number;
+    missingPartsNote?: string;
     edQty: number;
     mdQty: number;
     inHouseBalance: number;
@@ -41,6 +97,7 @@ export interface StyleReconciliationSummaryData {
     inQty: number;
     variance: number;
     outQty: number;
+    missingForStartedOut?: number;
     inHouseBalance: number;
   }>;
   inBatches: Array<{
@@ -84,10 +141,17 @@ export interface StyleInOutPrintPayload {
 
 interface StyleInOutPrintModalProps {
   payload: StyleInOutPrintPayload | null;
+  styles?: StyleMasterEntity[];
+  allBundles?: StyleBundleEntity[];
   onClose: () => void;
 }
 
-export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalProps) {
+export function StyleInOutPrintModal({
+  payload,
+  styles = [],
+  allBundles = [],
+  onClose,
+}: StyleInOutPrintModalProps) {
   const [activeDoc, setActiveDoc] = useState<PrintDocKind>(
     payload?.initialDoc || 'despatchNote'
   );
@@ -109,6 +173,80 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
   const totalGoodQty = bundles.reduce((sum, b) => sum + (b.goodQty || b.tagQty), 0);
   const totalEd = bundles.reduce((sum, b) => sum + b.edQty, 0);
   const totalMd = bundles.reduce((sum, b) => sum + b.mdQty, 0);
+
+  // Multi-part Set summaries (both for this Despatch/GatePass & cumulative Style Sent)
+  const despatchSetInfos = computeDespatchGroupSetSummaries(bundles, styles, {
+    treatAllProvidedAsOut: true,
+  })
+    .filter((s) => s.isMultiPart)
+    .map((thisSet) => {
+      const matchedStyle =
+        (thisSet.styleId ? styles.find((st) => st.id === thisSet.styleId) : null) ||
+        (bundles[0] ? findStyleForBundle(bundles[0], styles) : null);
+      const bundleIdsInDoc = new Set(bundles.map((b) => b.id));
+      const cumulativeStyleBundles = matchedStyle
+        ? [
+            ...allBundles.filter(
+              (b) =>
+                matchBundleToStyle(b, matchedStyle) &&
+                b.status === 'DISPATCHED' &&
+                !bundleIdsInDoc.has(b.id)
+            ),
+            ...bundles.filter((b) => matchBundleToStyle(b, matchedStyle)),
+          ]
+        : bundles;
+      const cumulativeSet = computeStyleSetSummary(matchedStyle, cumulativeStyleBundles, {
+        treatAllProvidedAsOut: true,
+      });
+      return { thisSet, cumulativeSet };
+    });
+
+  const renderDespatchSetBlock = () => {
+    if (despatchSetInfos.length === 0) return null;
+    return (
+      <div className="mt-3 border-2 border-black p-2.5 text-xs space-y-2 bg-slate-50/70 print:bg-white">
+        {despatchSetInfos.map(({ thisSet, cumulativeSet }) => (
+          <div key={thisSet.styleId || thisSet.styleName} className="space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dotted border-black pb-1">
+              <span className="font-black uppercase">
+                SET SUMMARY — {thisSet.styleCode ? `${thisSet.styleCode} ${thisSet.styleName}` : thisSet.styleName} ({thisSet.partCount} Parts = 1 Set)
+              </span>
+              <span className="font-mono font-black">
+                This Gate Pass: {thisSet.completeOutSets.toLocaleString()} Complete Sets
+                {thisSet.incompleteOutSets > 0
+                  ? ` (+${thisSet.incompleteOutSets} Partial)`
+                  : ''}{' '}
+                • Total Style Sent: {cumulativeSet.completeOutSets.toLocaleString()} Complete Sets
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10.5px]">
+              {cumulativeSet.partTotals.map((pt) => (
+                <span key={pt.partName}>
+                  <strong>{pt.partName}:</strong> {pt.outQty}
+                  {pt.missingForStartedOut > 0 ? ` (Short -${pt.missingForStartedOut})` : ' ✓'}
+                </span>
+              ))}
+            </div>
+            {cumulativeSet.incompleteSentBySize.length > 0 ? (
+              <div className="pt-1 space-y-1">
+                <div className="font-bold text-[10.5px]">
+                  <span className="uppercase underline mr-1">Missing Parts Breakdown:</span>
+                  {cumulativeSet.completeOutSets.toLocaleString()} /{' '}
+                  {cumulativeSet.startedOutSets.toLocaleString()} Sets Complete ({cumulativeSet.incompleteOutSets.toLocaleString()} Sets Short)
+                </div>
+                <PrintableMissingPartsTable items={cumulativeSet.incompleteSentBySize} compact />
+              </div>
+            ) : (
+              <div className="font-bold text-[11px] pt-0.5">
+                <span className="uppercase underline mr-1">Note:</span>
+                {cumulativeSet.missingNoteText}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  };
 
   const uniqueStyles = Array.from(
     new Set(
@@ -296,7 +434,7 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                   Size
                 </th>
                 <th className="border border-black px-1.5 py-1 font-bold text-center">E.D</th>
-                <th className="border border-black px-1.5 py-1 font-bold text-center">M.D</th>
+                <th className="border border-black px-1.5 py-1 font-bold text-center">F.D</th>
               </tr>
             </thead>
             <tbody>
@@ -380,6 +518,8 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
               </tr>
             </tbody>
           </table>
+
+          {renderDespatchSetBlock()}
 
           {/* Signature Footer */}
           <div className="grid grid-cols-4 gap-6 mt-12 pt-4 text-center text-xs">
@@ -488,7 +628,7 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                 <th className="border border-black px-2 py-1.5 font-black text-center">No Range</th>
                 <th className="border border-black px-2 py-1.5 font-black text-center">Size</th>
                 <th className="border border-black px-2 py-1.5 font-black text-center">Good Qty</th>
-                <th className="border border-black px-2 py-1.5 font-black text-center">E.D / M.D</th>
+                <th className="border border-black px-2 py-1.5 font-black text-center">E.D / F.D</th>
                 <th className="border border-black px-2 py-1.5 font-black text-left">Remarks</th>
               </tr>
             </thead>
@@ -541,6 +681,8 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
               </tr>
             </tbody>
           </table>
+
+          {renderDespatchSetBlock()}
 
           {despatch.remarks && (
             <div className="mt-3 p-2.5 border border-black text-xs">
@@ -670,10 +812,10 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                   QTY
                 </th>
                 <th rowSpan={2} className="border border-black px-1.5 py-1 font-black text-center w-[6%]">
-                  MD
+                  E.D
                 </th>
                 <th rowSpan={2} className="border border-black px-1.5 py-1 font-black text-center w-[6%]">
-                  ED
+                  F.D
                 </th>
                 <th rowSpan={2} className="border border-black px-2 py-1 font-black text-center w-[17%]">
                   REMARKS
@@ -706,10 +848,10 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                     {b.goodQty}
                   </td>
                   <td className="border border-black px-1 py-0.5 font-mono text-center">
-                    {b.mdQty > 0 ? b.mdQty : ''}
+                    {b.edQty > 0 ? b.edQty : ''}
                   </td>
                   <td className="border border-black px-1 py-0.5 font-mono text-center">
-                    {b.edQty > 0 ? b.edQty : ''}
+                    {b.mdQty > 0 ? b.mdQty : ''}
                   </td>
                   <td className="border border-black px-2 py-0.5 text-[11px]">{b.remarks}</td>
                 </tr>
@@ -741,10 +883,10 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                   {totalGoodQty}
                 </td>
                 <td className="border-2 border-black px-1 py-1.5 font-mono text-center">
-                  {totalMd > 0 ? totalMd : ''}
+                  {totalEd > 0 ? totalEd : ''}
                 </td>
                 <td className="border-2 border-black px-1 py-1.5 font-mono text-center">
-                  {totalEd > 0 ? totalEd : ''}
+                  {totalMd > 0 ? totalMd : ''}
                 </td>
                 <td className="border-2 border-black px-2 py-1.5">&nbsp;</td>
               </tr>
@@ -844,14 +986,15 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                 </div>
                 <div className="border-2 border-black p-2 rounded bg-indigo-50 print:bg-white">
                   <div className="text-[9px] font-bold uppercase text-indigo-800 print:text-black">
-                    Total Sent Out
+                    {summaryData.setSummary?.isMultiPart ? 'Complete Sets Out' : 'Total Sent Out'}
                   </div>
                   <div className="text-base font-black font-mono">
                     {summaryData.totalOutQty.toLocaleString()}
+                    {summaryData.setSummary?.isMultiPart ? ' Sets' : ''}
                   </div>
                 </div>
                 <div className="border-2 border-black p-2 rounded">
-                  <div className="text-[9px] font-bold uppercase text-slate-600">Damage (ED/MD)</div>
+                  <div className="text-[9px] font-bold uppercase text-slate-600">Damage (E.D/F.D)</div>
                   <div className="text-base font-black font-mono">
                     {summaryData.totalEd}/{summaryData.totalMd}
                   </div>
@@ -865,6 +1008,27 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
               </div>
             );
           })()}
+
+          {/* Multi-Part Complete Sets & Missing Parts Note */}
+          {summaryData.setSummary?.isMultiPart && (
+            <div className="border-2 border-black p-3 rounded text-xs bg-amber-50/70 print:bg-white space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-black">
+                <span>
+                  SET COMPLETION CHECK ({summaryData.setSummary.partCount} PARTS = 1 COMPLETE SET)
+                </span>
+                <span className="font-mono">
+                  Complete Sets Sent: {summaryData.setSummary.completeOutSets.toLocaleString()} /{' '}
+                  {summaryData.setSummary.startedOutSets.toLocaleString()} Started Sets (Order:{' '}
+                  {summaryData.orderQty.toLocaleString()})
+                </span>
+              </div>
+              {summaryData.setSummary.incompleteSentBySize.length > 0 ? (
+                <PrintableMissingPartsTable items={summaryData.setSummary.incompleteSentBySize} />
+              ) : (
+                <div className="font-bold">{summaryData.setSummary.missingNoteText}</div>
+              )}
+            </div>
+          )}
 
           {/* Size-Wise In / Extra-Short / Out Breakdown */}
           <div>
@@ -881,7 +1045,7 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                     In Variance (+Extra / -Short)
                   </th>
                   <th className="border border-black px-2 py-1.5 text-right font-black">Sent Out</th>
-                  <th className="border border-black px-2 py-1.5 text-center font-black">E.D / M.D</th>
+                  <th className="border border-black px-2 py-1.5 text-center font-black">E.D / F.D</th>
                   <th className="border border-black px-2 py-1.5 text-right font-black">In-House Bal.</th>
                 </tr>
               </thead>
@@ -914,6 +1078,12 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                     </td>
                     <td className="border border-black px-2 py-1 font-mono font-black text-right">
                       {sr.outQty.toLocaleString()}
+                      {summaryData.setSummary?.isMultiPart ? ' Sets' : ''}
+                      {sr.missingPartsNote && (
+                        <div className="text-[9.5px] font-sans font-bold text-rose-700 print:text-black">
+                          Short: {sr.missingPartsNote}
+                        </div>
+                      )}
                     </td>
                     <td className="border border-black px-2 py-1 font-mono text-center">
                       {sr.edQty}/{sr.mdQty}
@@ -965,6 +1135,11 @@ export function StyleInOutPrintModal({ payload, onClose }: StyleInOutPrintModalP
                       </td>
                       <td className="border border-black px-2 py-1 font-mono font-black text-right">
                         {pr.outQty.toLocaleString()}
+                        {(pr.missingForStartedOut || 0) > 0 && (
+                          <span className="ml-1 text-[10px] text-rose-700 print:text-black">
+                            (-{pr.missingForStartedOut} to complete sets)
+                          </span>
+                        )}
                       </td>
                       <td className="border border-black px-2 py-1 font-mono font-bold text-right">
                         {pr.inHouseBalance.toLocaleString()}

@@ -18,6 +18,15 @@ import {
   deleteQualityBlockAction,
   saveQualityDeliveryTargetAction,
 } from '@/actions/quality';
+import type { StyleInOutBundle } from '@/actions/style-in-out';
+import {
+  computeStyleSetSummary,
+  matchBundleToStyle,
+} from '@/components/style-in-out/style-set-utils';
+import {
+  computeStyleProductionMetrics,
+  matchProductionPlanToStyle,
+} from '@/lib/production-set-metrics';
 import {
   ClipboardCheck,
   Calendar,
@@ -55,6 +64,7 @@ interface QualityManagementProps {
   initialQualityBundle: QualityBundle;
   onQualityBundleChange?: (bundle: QualityBundle) => void;
   externalSubTab?: QualitySubTab;
+  styleInOutBundle?: StyleInOutBundle;
 }
 
 export type QualitySubTab =
@@ -167,6 +177,7 @@ export function QualityManagement({
   initialQualityBundle,
   onQualityBundleChange,
   externalSubTab,
+  styleInOutBundle,
 }: QualityManagementProps) {
   const uid = useId();
   const [subTab, setSubTab] = useState<QualitySubTab>(externalSubTab || 'checkingEditor');
@@ -627,6 +638,7 @@ export function QualityManagement({
 
   // Aggregate Per-Style Checking Metrics across ALL quality blocks
   const styleQualityMetricsMap = useMemo(() => {
+    const styleInOutBundles = styleInOutBundle?.bundles || [];
     const map = new Map<
       string,
       {
@@ -638,12 +650,19 @@ export function QualityManagement({
         defectQty: number;
         remainingQty: number;
         todayDeliveryQty: number;
+        deliveredSetsQty: number;
+        deliveredIncompleteSets: number;
+        deliveredIsMultiPart: boolean;
+        deliveredRawOutPartPcs: number;
+        deliveredMissingNote: string;
         lastCheckDate: string;
         isDone: boolean;
       }
     >();
 
     for (const s of styles) {
+      const matchedInOut = styleInOutBundles.filter((b) => matchBundleToStyle(b, s));
+      const setSummary = computeStyleSetSummary(s, matchedInOut);
       map.set(s.id, {
         style: s,
         orderQty: s.qty,
@@ -653,36 +672,22 @@ export function QualityManagement({
         defectQty: 0,
         remainingQty: s.qty,
         todayDeliveryQty: getDeliveryTargetForStyle(s, planDate),
+        deliveredSetsQty: setSummary.completeOutSets,
+        deliveredIncompleteSets: setSummary.incompleteOutSets,
+        deliveredIsMultiPart: setSummary.isMultiPart,
+        deliveredRawOutPartPcs: setSummary.rawOutPartPcs,
+        deliveredMissingNote: setSummary.missingNoteText,
         lastCheckDate: s.completedAt ? s.completedAt.split('T')[0] : '',
         isDone: s.isCompleted === true,
       });
     }
 
-    // Track Production done qty per style so styles completed in Production are also treated as Done
+    // Track Production done qty per style (Complete Sets for multi-part) so styles completed in Production are also treated as Done
     const prodDoneByStyleId = new Map<string, number>();
     for (const s of styles) {
-      const manualDone = (s.sizeBreakdown || []).reduce(
-        (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
-        0
-      );
-      if (manualDone > 0) {
-        prodDoneByStyleId.set(s.id, manualDone);
-      }
-    }
-    for (const p of productionBundle.plans || []) {
-      const matched =
-        (p.styleId && map.get(p.styleId)) ||
-        Array.from(map.values()).find(
-          (item) =>
-            (p.styleCode && item.style.code === p.styleCode) ||
-            item.style.name.trim().toLowerCase() === p.styleName.trim().toLowerCase()
-        );
-      if (matched) {
-        prodDoneByStyleId.set(
-          matched.style.id,
-          (prodDoneByStyleId.get(matched.style.id) || 0) + p.actualQty
-        );
-      }
+      const sPlans = (productionBundle.plans || []).filter((p) => matchProductionPlanToStyle(p, s));
+      const prodMetrics = computeStyleProductionMetrics(s, sPlans);
+      prodDoneByStyleId.set(s.id, prodMetrics.doneQty);
     }
 
     for (const b of blocks) {
@@ -720,7 +725,7 @@ export function QualityManagement({
 
     return Array.from(map.values());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [styles, blocks, productionBundle.plans, deliveryTargets, planDate]);
+  }, [styles, blocks, productionBundle.plans, styleInOutBundle?.bundles, deliveryTargets, planDate]);
 
   const activeStylesMetrics = useMemo(
     () => styleQualityMetricsMap.filter((item) => !item.isDone),
@@ -2444,6 +2449,11 @@ export function QualityManagement({
                     todayPlanQty,
                     actualDoneQty,
                     todayDeliveryQty,
+                    deliveredSetsQty,
+                    deliveredIncompleteSets,
+                    deliveredIsMultiPart,
+                    deliveredRawOutPartPcs,
+                    deliveredMissingNote,
                   } = item;
                   const cStyle = getCompanyColor(style.company);
                   const isEditingDelivery = editingDeliveryStyleId === style.id;
@@ -2569,6 +2579,38 @@ export function QualityManagement({
                             </span>
                           </button>
                         )}
+                      </div>
+
+                      {/* BOX 5: Gate Pass Out Delivered Qty (Sets) */}
+                      <div
+                        className="bg-teal-50/75 p-2 rounded-lg border border-teal-200 flex items-center justify-between gap-2"
+                        title={
+                          deliveredIsMultiPart
+                            ? deliveredMissingNote
+                            : `Gate Pass Out: ${deliveredSetsQty.toLocaleString()} Pcs`
+                        }
+                      >
+                        <div className="min-w-0">
+                          <span className="text-[9px] font-extrabold text-teal-800 block uppercase">
+                            Delivered Qty (Gate Pass Out)
+                          </span>
+                          <span className="text-[9px] font-semibold text-teal-700/90 block truncate">
+                            Rem to Deliver: {Math.max(0, orderQty - deliveredSetsQty).toLocaleString()}
+                            {deliveredIsMultiPart && deliveredIncompleteSets > 0
+                              ? ` • +${deliveredIncompleteSets} partial`
+                              : deliveredIsMultiPart && deliveredRawOutPartPcs > 0
+                              ? ` • ${deliveredRawOutPartPcs.toLocaleString()} part pcs`
+                              : ''}
+                          </span>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span className="font-black text-teal-700 text-sm font-mono">
+                            {deliveredSetsQty.toLocaleString()}
+                          </span>
+                          <span className="text-[10px] font-bold text-teal-700 ml-1">
+                            {deliveredIsMultiPart ? 'Sets' : 'Pcs'}
+                          </span>
+                        </div>
                       </div>
 
                       {deliveryBelowOrEqualPlan && (

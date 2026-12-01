@@ -21,6 +21,10 @@ import {
   ProductionManagement,
   type ProductionSubTab,
 } from '@/components/production/production-management';
+import {
+  StyleInOutManagement,
+  type StyleInOutSubTab,
+} from '@/components/style-in-out/style-in-out-management';
 import { QualityManagement, type QualitySubTab } from '@/components/quality/quality-management';
 import {
   QuotationsManagement,
@@ -68,6 +72,7 @@ import {
   Boxes,
   Layers,
   Truck,
+  ArrowDownToLine,
   PlusCircle,
   PackagePlus,
   Receipt,
@@ -109,6 +114,7 @@ export function PayrollManager({
   initialProductionBundle = { companies: [], machines: [], styles: [], plans: [] },
   initialQualityBundle = { checkers: [], blocks: [], deliveryTargets: [] },
   initialQuotations = [],
+  initialStyleInOutBundle = { cloudReady: false, batches: [], bundles: [], despatches: [] },
   sessionInfo,
 }: PayrollManagerProps) {
   const router = useRouter();
@@ -121,9 +127,7 @@ export function PayrollManager({
   );
   const allowedSet = useMemo(() => new Set<ErpModuleId>(allowedModules), [allowedModules]);
   const [activeTab, setActiveTab] = useState<WorkspaceTabId>(
-    allowedModules.includes('dashboard')
-      ? 'dashboard'
-      : allowedModules.find((m) => m !== 'styleInOut') || 'dashboard'
+    allowedModules.includes('dashboard') ? 'dashboard' : allowedModules[0] || 'dashboard'
   );
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const [payrollOpen, setPayrollOpen] = useState(false);
@@ -131,6 +135,7 @@ export function PayrollManager({
   const [needleSubTab, setNeedleSubTab] = useState<NeedleSubTab>('inventory');
   const [inventorySubTab, setInventorySubTab] = useState<NormalInventorySubTab>('inventory');
   const [productionSubTab, setProductionSubTab] = useState<ProductionSubTab>('planEditor');
+  const [styleInOutSubTab, setStyleInOutSubTab] = useState<StyleInOutSubTab>('overview');
   const [qualitySubTab, setQualitySubTab] = useState<QualitySubTab>('checkingEditor');
   const [billingSubTab, setBillingSubTab] = useState<BillingWorkspaceTab>('invoices');
   const [financeSubTab, setFinanceSubTab] = useState<FinanceSubTab>('dashboard');
@@ -166,6 +171,8 @@ export function PayrollManager({
   const [employees, setEmployees] = useState<EmployeeEntity[]>(initialEmployees);
   const [productionBundle, setProductionBundle] =
     useState<ProductionBundle>(initialProductionBundle);
+  const [styleInOutBundle, setStyleInOutBundle] =
+    useState<StyleInOutBundle>(initialStyleInOutBundle);
   const [qualityBundle, setQualityBundle] =
     useState<QualityBundle>(initialQualityBundle);
   const [calculatorEmployeeId, setCalculatorEmployeeId] = useState<string | undefined>(
@@ -265,9 +272,8 @@ export function PayrollManager({
         id: 'styleInOut',
         section: 'overview',
         label: 'Style In & Out',
-        subtitle: 'Under Construction — Coming Soon',
-        badge: 'Under Construction',
-        isUpcoming: true,
+        subtitle: 'Cut-In Receiving, Bundle Check & Gate Pass',
+        badge: styleInOutBundle.bundles.length > 0 ? String(styleInOutBundle.bundles.length) : 'Live',
         icon: Truck,
       },
       {
@@ -302,7 +308,7 @@ export function PayrollManager({
         icon: Landmark,
       },
     ],
-    [employees.length, initialQuotations]
+    [employees.length, initialQuotations, styleInOutBundle.bundles.length]
   );
 
   const visibleNavItems = useMemo(
@@ -648,17 +654,55 @@ export function PayrollManager({
                 key: 'styleInOut',
                 allowed: allowedSet.has('styleInOut'),
                 title: 'Style In & Out',
-                subtitle: 'Under Construction',
+                subtitle: 'Cut-In, Bundle Check & Gate Pass',
                 icon: Truck,
-                isActive: false,
-                isLocked: true,
+                isActive: activeTab === 'styleInOut',
                 subItems: [
                   {
-                    id: 'sio-locked',
-                    label: 'Under Construction',
-                    icon: Clock,
-                    isSelected: false,
-                    onSelect: () => {},
+                    id: 'sio-overview',
+                    label: 'Style Balance & Finder',
+                    badge: String(styleInOutBundle.bundles.length),
+                    icon: Layers,
+                    isSelected: activeTab === 'styleInOut' && styleInOutSubTab === 'overview',
+                    onSelect: () => {
+                      setActiveTab('styleInOut');
+                      setStyleInOutSubTab('overview');
+                    },
+                  },
+                  {
+                    id: 'sio-cutIn',
+                    label: 'Cut In (Receiving)',
+                    badge: String(styleInOutBundle.batches.length),
+                    icon: ArrowDownToLine,
+                    isSelected: activeTab === 'styleInOut' && styleInOutSubTab === 'cutIn',
+                    onSelect: () => {
+                      setActiveTab('styleInOut');
+                      setStyleInOutSubTab('cutIn');
+                    },
+                  },
+                  {
+                    id: 'sio-bundleCheck',
+                    label: 'Bundle Check List',
+                    badge: String(
+                      styleInOutBundle.bundles.filter((b) => b.status !== 'DISPATCHED').length
+                    ),
+                    icon: ClipboardCheck,
+                    isSelected: activeTab === 'styleInOut' && styleInOutSubTab === 'bundleCheck',
+                    onSelect: () => {
+                      setActiveTab('styleInOut');
+                      setStyleInOutSubTab('bundleCheck');
+                    },
+                  },
+                  {
+                    id: 'sio-despatchOut',
+                    label: 'Out / Gate Pass',
+                    badge: String(styleInOutBundle.despatches.length),
+                    icon: Truck,
+                    isSelected: activeTab === 'styleInOut' && styleInOutSubTab === 'despatchOut',
+                    onSelect: () => {
+                      setActiveTab('styleInOut');
+                      setStyleInOutSubTab('despatchOut');
+                    },
                   },
                 ],
               },
@@ -1313,26 +1357,20 @@ export function PayrollManager({
                 externalSubTab={productionSubTab}
                 userRole={sessionInfo?.role || null}
                 userLabel={sessionInfo?.userLabel || sessionInfo?.email || null}
+                styleInOutBundle={styleInOutBundle}
               />
             </div>
           )}
 
           {activeTab === 'styleInOut' && allowedSet.has('styleInOut') && (
             <div role="tabpanel" aria-labelledby={`${tabIdPrefix}-desktop-styleInOut`}>
-              <div className="bg-white rounded-2xl border border-amber-200 shadow-xs p-10 text-center space-y-3 max-w-xl mx-auto mt-6">
-                <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
-                  <Clock className="w-7 h-7" />
-                </div>
-                <span className="inline-block px-3 py-1 rounded-full bg-amber-100 text-amber-900 text-[11px] font-black uppercase tracking-wider">
-                  Under Construction
-                </span>
-                <h3 className="text-lg font-black text-slate-900">
-                  Style In &amp; Out Control Module
-                </h3>
-                <p className="text-xs text-slate-500">
-                  This section is currently under construction and temporarily locked.
-                </p>
-              </div>
+              <StyleInOutManagement
+                employees={employees}
+                productionBundle={productionBundle}
+                initialStyleInOutBundle={styleInOutBundle}
+                onBundleChange={setStyleInOutBundle}
+                externalSubTab={styleInOutSubTab}
+              />
             </div>
           )}
 
@@ -1344,6 +1382,7 @@ export function PayrollManager({
                 initialQualityBundle={qualityBundle}
                 onQualityBundleChange={setQualityBundle}
                 externalSubTab={qualitySubTab}
+                styleInOutBundle={styleInOutBundle}
               />
             </div>
           )}

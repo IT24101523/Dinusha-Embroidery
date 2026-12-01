@@ -4,6 +4,7 @@ import { supabaseAdmin, formatSupabaseError } from '@/lib/supabase/admin';
 import { revalidatePath } from 'next/cache';
 import { checkErpSessionAction } from '@/actions/auth';
 import { recordAuditLog } from '@/lib/audit';
+import { computeStyleProductionMetrics } from '@/lib/production-set-metrics';
 
 export interface ClientCompanyEntity {
   id: string;
@@ -868,30 +869,28 @@ export async function updateStyleSizeDoneQtyAction(input: {
 
     const { data: allPlans } = await supabaseAdmin
       .from('production_assignments')
-      .select('style_id, style_code, style_name, garment_size, actual_qty');
+      .select('style_id, style_code, style_name, part_name, garment_size, plan_qty, actual_qty');
 
-    const systemDoneBySize = new Map<string, number>();
-    let totalSystemDone = 0;
-
-    for (const r of (allPlans || []) as Array<Record<string, unknown>>) {
-      const rStyleId = r.style_id ? String(r.style_id) : '';
-      const rStyleCode = String(r.style_code || '').trim().toLowerCase();
-      const rStyleName = String(r.style_name || '').trim().toLowerCase();
-
-      const matchesStyle =
-        rStyleId === styleId ||
-        (styleCodeStr && rStyleCode === styleCodeStr.toLowerCase()) ||
-        (styleNameStr && rStyleName === styleNameStr.toLowerCase());
-
-      if (!matchesStyle) continue;
-
-      const act = Math.max(0, Math.round(Number(r.actual_qty || 0)));
-      totalSystemDone += act;
-      const szKey = String(r.garment_size || '').trim().toUpperCase();
-      if (szKey) {
-        systemDoneBySize.set(szKey, (systemDoneBySize.get(szKey) || 0) + act);
-      }
-    }
+    const matchingPlans = ((allPlans || []) as Array<Record<string, unknown>>)
+      .filter((r) => {
+        const rStyleId = r.style_id ? String(r.style_id) : '';
+        const rStyleCode = String(r.style_code || '').trim().toLowerCase();
+        const rStyleName = String(r.style_name || '').trim().toLowerCase();
+        return (
+          rStyleId === styleId ||
+          (styleCodeStr && rStyleCode === styleCodeStr.toLowerCase()) ||
+          (styleNameStr && rStyleName === styleNameStr.toLowerCase())
+        );
+      })
+      .map((r) => ({
+        styleId: r.style_id ? String(r.style_id) : null,
+        styleCode: String(r.style_code || ''),
+        styleName: String(r.style_name || ''),
+        partName: String(r.part_name || ''),
+        size: String(r.garment_size || ''),
+        planQty: Math.max(0, Math.round(Number(r.plan_qty || 0))),
+        actualQty: Math.max(0, Math.round(Number(r.actual_qty || 0))),
+      }));
 
     const updatesMap = new Map<string, number>();
     for (const u of input.sizeUpdates || []) {
@@ -903,6 +902,9 @@ export async function updateStyleSizeDoneQtyAction(input: {
     const rawSizes = Array.isArray(styleRow.size_breakdown)
       ? (styleRow.size_breakdown as Array<Record<string, unknown>>)
       : [];
+    const rawParts = Array.isArray(styleRow.parts)
+      ? (styleRow.parts as Array<Record<string, unknown>>)
+      : [];
 
     if (rawSizes.length === 0) {
       return {
@@ -910,6 +912,30 @@ export async function updateStyleSizeDoneQtyAction(input: {
         error: 'This style has no registered sizes yet. Please add sizes in Style CRUD first.',
       };
     }
+
+    const baseSizeMetrics = computeStyleProductionMetrics(
+      {
+        id: styleId,
+        code: styleCodeStr,
+        name: styleNameStr,
+        qty: Math.max(0, Math.round(Number(styleRow.order_qty || 0))),
+        sizeBreakdown: rawSizes.map((sz) => ({
+          size: String(sz.size || '').trim(),
+          qty: Math.max(0, Math.round(Number(sz.qty || 0))),
+        })),
+        parts: rawParts.map((p) => ({
+          name: String(p.name || '').trim(),
+          qty: Math.max(0, Math.round(Number(p.qty || 0))),
+        })),
+      },
+      matchingPlans
+    );
+
+    const systemDoneBySize = new Map<string, number>();
+    for (const sm of baseSizeMetrics.sizeMetrics) {
+      systemDoneBySize.set(sm.size.trim().toUpperCase(), sm.systemDoneQty);
+    }
+    const totalSystemDone = baseSizeMetrics.systemDoneQty;
 
     const auditChanges: Array<{
       size: string;
@@ -1136,6 +1162,18 @@ export async function saveProductionBlockAction(
       timeZone: 'Asia/Colombo',
     }).format(new Date());
 
+    const isCreatingPastDatePlan = !id && payload.date < todayColombo;
+    let adminSession: Awaited<ReturnType<typeof checkErpSessionAction>> | null = null;
+    if (isCreatingPastDatePlan) {
+      adminSession = await checkErpSessionAction();
+      if (!adminSession.authenticated || adminSession.role !== 'SUPER_ADMIN') {
+        return {
+          success: false,
+          error: 'Only Super Admin can add new production plans for past dates.',
+        };
+      }
+    }
+
     if (payload.date >= todayColombo && actualQty > 0) {
       return {
         success: false,
@@ -1195,34 +1233,82 @@ export async function saveProductionBlockAction(
       savedRow = data;
     }
 
+    if (isCreatingPastDatePlan && adminSession?.authenticated) {
+      await recordAuditLog({
+        actor: {
+          userId: adminSession.userId,
+          email: adminSession.email,
+          name: adminSession.userLabel || adminSession.email || 'Super Admin',
+          role: adminSession.role,
+        },
+        module: 'PRODUCTION',
+        action: 'ADMIN_PAST_DATE_PLAN_CREATE',
+        summary: `Added backdated production plan for ${payload.styleCode || payload.styleName} on ${payload.date} (${payload.machineName}, Plan: ${planQty}, Actual: ${actualQty})`,
+        metadata: {
+          date: payload.date,
+          shift: payload.shift,
+          machineName: payload.machineName,
+          styleId: payload.styleId || null,
+          styleCode: payload.styleCode,
+          styleName: payload.styleName,
+          partName: payload.partName || '',
+          size: payload.size,
+          planQty,
+          actualQty,
+        },
+      });
+    }
+
     if (payload.styleId) {
       const [{ data: styleRow }, { data: stylePlans }] = await Promise.all([
         supabaseAdmin
           .from('styles')
-          .select('id, order_qty, size_breakdown, is_completed, completed_at')
+          .select('id, style_code, style_name, order_qty, size_breakdown, parts, is_completed, completed_at')
           .eq('id', payload.styleId)
           .maybeSingle(),
         supabaseAdmin
           .from('production_assignments')
-          .select('actual_qty')
+          .select('style_id, style_code, style_name, part_name, garment_size, plan_qty, actual_qty')
           .eq('style_id', payload.styleId),
       ]);
 
       if (styleRow) {
-        const systemDone = (stylePlans || []).reduce(
-          (sum, r: Record<string, unknown>) => sum + Math.max(0, Number(r.actual_qty || 0)),
-          0
-        );
-        const manualDone = Array.isArray(styleRow.size_breakdown)
-          ? (styleRow.size_breakdown as Array<Record<string, unknown>>).reduce(
-              (sum, sz) =>
-                sum + Math.max(0, Math.round(Number(sz.manualDoneQty ?? sz.manual_done_qty ?? 0))),
-              0
-            )
-          : 0;
-        const totalDone = systemDone + manualDone;
+        const rawSizes = Array.isArray(styleRow.size_breakdown)
+          ? (styleRow.size_breakdown as Array<Record<string, unknown>>)
+          : [];
+        const rawParts = Array.isArray(styleRow.parts)
+          ? (styleRow.parts as Array<Record<string, unknown>>)
+          : [];
         const orderQty = Math.max(1, Number(styleRow.order_qty || 1));
-        if (totalDone >= orderQty && !styleRow.is_completed) {
+
+        const computed = computeStyleProductionMetrics(
+          {
+            id: String(styleRow.id),
+            code: String(styleRow.style_code || ''),
+            name: String(styleRow.style_name || ''),
+            qty: orderQty,
+            sizeBreakdown: rawSizes.map((sz) => ({
+              size: String(sz.size || '').trim(),
+              qty: Math.max(0, Math.round(Number(sz.qty || 0))),
+              manualDoneQty: Math.max(0, Math.round(Number(sz.manualDoneQty ?? sz.manual_done_qty ?? 0))),
+            })),
+            parts: rawParts.map((p) => ({
+              name: String(p.name || '').trim(),
+              qty: Math.max(0, Math.round(Number(p.qty || 0))),
+            })),
+          },
+          ((stylePlans || []) as Array<Record<string, unknown>>).map((r) => ({
+            styleId: r.style_id ? String(r.style_id) : null,
+            styleCode: String(r.style_code || ''),
+            styleName: String(r.style_name || ''),
+            partName: String(r.part_name || ''),
+            size: String(r.garment_size || ''),
+            planQty: Math.max(0, Math.round(Number(r.plan_qty || 0))),
+            actualQty: Math.max(0, Math.round(Number(r.actual_qty || 0))),
+          }))
+        );
+
+        if (computed.doneQty >= orderQty && !styleRow.is_completed) {
           const nowIso = new Date().toISOString();
           await supabaseAdmin
             .from('styles')

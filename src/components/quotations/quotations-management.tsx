@@ -26,6 +26,10 @@ import {
 import { saveCompanyAction, type ProductionBundle } from '@/actions/production';
 import type { QualityBundle } from '@/actions/quality';
 import {
+  computeStyleProductionMetrics,
+  matchProductionPlanToStyle,
+} from '@/lib/production-set-metrics';
+import {
   submitApprovalRequestAction,
   fetchApprovalRequestsAction,
   type ErpApprovalRequestEntity,
@@ -447,10 +451,8 @@ export function QuotationsManagement({
           : st.currency === 'GBP'
           ? 385
           : 1;
-      const manualDone = (st.sizeBreakdown || []).reduce(
-        (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
-        0
-      );
+      const stPlans = plans.filter((p) => matchProductionPlanToStyle(p, st));
+      const metrics = computeStyleProductionMetrics(st, stPlans);
       map.set(st.code, {
         code: st.code,
         name: st.name,
@@ -459,17 +461,10 @@ export function QuotationsManagement({
         unitPriceLkr: Math.round((Number(st.price) || 0) * fx * 100) / 100,
         currency: st.currency || 'LKR',
         rawPrice: Number(st.price) || 0,
-        producedQty: manualDone,
+        producedQty: metrics.doneQty,
         qcCheckedQty: 0,
         qcDefectQty: 0,
       });
-    });
-
-    plans.forEach((p) => {
-      const entry = map.get(p.styleCode);
-      if (entry) {
-        entry.producedQty += Number(p.actualQty) || 0;
-      }
     });
 
     qcBlocks.forEach((b) => {

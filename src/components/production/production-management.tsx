@@ -26,6 +26,17 @@ import {
   fetchProductionBundleAction,
 } from '@/actions/production';
 import type { UserRole } from '@/db/schema/users';
+import type { StyleInOutBundle } from '@/actions/style-in-out';
+import {
+  computeStyleSetSummary,
+  matchBundleToStyle,
+} from '@/components/style-in-out/style-set-utils';
+import {
+  StyleSizeProgressMetric,
+  StyleProductionSetMetrics,
+  computeStyleProductionMetrics,
+  matchProductionPlanToStyle,
+} from '@/lib/production-set-metrics';
 import { NeedleTypeItem } from '@/components/needle/needle-management';
 import { NormalInventoryItem } from '@/components/inventory/normal-inventory-management';
 import {
@@ -194,17 +205,7 @@ interface ProductionManagementProps {
   externalSubTab?: ProductionSubTab;
   userRole?: UserRole | null;
   userLabel?: string | null;
-}
-
-interface StyleSizeProgressMetric {
-  size: string;
-  orderQty: number;
-  plannedQty: number;
-  systemDoneQty: number;
-  manualDoneQty: number;
-  doneQty: number;
-  remainingQty: number;
-  isSizeDone: boolean;
+  styleInOutBundle?: StyleInOutBundle;
 }
 
 function createEmptyPart(defaultNeedle = '', defaultBacking = 'No Backing'): StylePartItem {
@@ -223,6 +224,7 @@ export function ProductionManagement({
   onBundleChange,
   externalSubTab,
   userRole = null,
+  styleInOutBundle,
 }: ProductionManagementProps) {
   const isSuperAdmin = userRole === 'SUPER_ADMIN';
   const uid = useId();
@@ -1348,6 +1350,7 @@ export function ProductionManagement({
   const [planStartTime, setPlanStartTime] = useState('08:00');
   const [planEndTime, setPlanEndTime] = useState('18:00');
   const [planQty, setPlanQty] = useState<number>(220);
+  const [schedulePastActualQty, setSchedulePastActualQty] = useState<string>('0');
   const [planOperator, setPlanOperator] = useState('');
   const [planHelper, setPlanHelper] = useState('None');
 
@@ -1412,98 +1415,41 @@ export function ProductionManagement({
     }
   }, [companies, planCompany]);
 
-  // Aggregate Per-Style & Per-Size Order & Production Breakdown across ALL plans + Admin Manual Done Qty
-  const styleMetricsMap = useMemo(() => {
+  // Gate Pass Delivered Qty (Complete Sets Out from Style In & Out) per Style ID
+  const deliveredSetsByStyleId = useMemo(() => {
     const map = new Map<
       string,
       {
-        style: StyleMasterEntity;
-        orderQty: number;
-        plannedQty: number;
-        systemDoneQty: number;
-        manualDoneQty: number;
-        doneQty: number;
-        remaining: number;
-        lastPlanDate: string;
-        isDone: boolean;
-        sizeMetrics: StyleSizeProgressMetric[];
-        planBySizeKey: Map<string, { planned: number; sysDone: number }>;
+        deliveredSets: number;
+        startedOutSets: number;
+        incompleteOutSets: number;
+        rawOutPartPcs: number;
+        isMultiPart: boolean;
+        missingNoteText: string;
       }
     >();
-
+    const allBundles = styleInOutBundle?.bundles || [];
     for (const s of styles) {
-      const manualDoneTotal = (s.sizeBreakdown || []).reduce(
-        (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
-        0
-      );
+      const styleBundles = allBundles.filter((b) => matchBundleToStyle(b, s));
+      const ss = computeStyleSetSummary(s, styleBundles);
       map.set(s.id, {
-        style: s,
-        orderQty: s.qty,
-        plannedQty: 0,
-        systemDoneQty: 0,
-        manualDoneQty: manualDoneTotal,
-        doneQty: manualDoneTotal,
-        remaining: Math.max(0, s.qty - manualDoneTotal),
-        lastPlanDate: s.completedAt ? s.completedAt.split('T')[0] : '',
-        isDone: s.isCompleted === true,
-        sizeMetrics: [],
-        planBySizeKey: new Map(),
+        deliveredSets: ss.completeOutSets,
+        startedOutSets: ss.startedOutSets,
+        incompleteOutSets: ss.incompleteOutSets,
+        rawOutPartPcs: ss.rawOutPartPcs,
+        isMultiPart: ss.isMultiPart,
+        missingNoteText: ss.missingNoteText,
       });
     }
+    return map;
+  }, [styles, styleInOutBundle?.bundles]);
 
-    for (const p of plans) {
-      const matched =
-        (p.styleId && map.get(p.styleId)) ||
-        Array.from(map.values()).find(
-          (item) =>
-            (p.styleCode && item.style.code === p.styleCode) ||
-            item.style.name === p.styleName
-        );
-      if (matched) {
-        matched.plannedQty += p.planQty;
-        matched.systemDoneQty += p.actualQty;
-        matched.doneQty = matched.systemDoneQty + matched.manualDoneQty;
-        matched.remaining = Math.max(0, matched.orderQty - matched.doneQty);
-        if (!matched.lastPlanDate || p.date > matched.lastPlanDate) {
-          matched.lastPlanDate = p.date;
-        }
-        const szKey = String(p.size || '').trim().toUpperCase();
-        if (szKey) {
-          const prevSz = matched.planBySizeKey.get(szKey) || { planned: 0, sysDone: 0 };
-          prevSz.planned += p.planQty;
-          prevSz.sysDone += p.actualQty;
-          matched.planBySizeKey.set(szKey, prevSz);
-        }
-      }
-    }
-
-    for (const item of map.values()) {
-      item.sizeMetrics = (item.style.sizeBreakdown || []).map((sz) => {
-        const szKey = sz.size.trim().toUpperCase();
-        const planBucket = item.planBySizeKey.get(szKey);
-        const sysDone = planBucket ? planBucket.sysDone : 0;
-        const planned = planBucket ? planBucket.planned : 0;
-        const manualDone = Math.max(0, Math.round(Number(sz.manualDoneQty || 0)));
-        const totalSzDone = sysDone + manualDone;
-        const szRem = Math.max(0, sz.qty - totalSzDone);
-        return {
-          size: sz.size,
-          orderQty: sz.qty,
-          plannedQty: planned,
-          systemDoneQty: sysDone,
-          manualDoneQty: manualDone,
-          doneQty: totalSzDone,
-          remainingQty: szRem,
-          isSizeDone: sz.qty > 0 && totalSzDone >= sz.qty,
-        };
-      });
-
-      if (item.style.isCompleted || (item.orderQty > 0 && item.doneQty >= item.orderQty)) {
-        item.isDone = true;
-      }
-    }
-
-    return Array.from(map.values());
+  // Aggregate Per-Style & Per-Size Order & Production Breakdown across ALL plans + Admin Manual Done Qty (Set-aware for Multi-Part Styles)
+  const styleMetricsMap = useMemo<StyleProductionSetMetrics<StyleMasterEntity>[]>(() => {
+    return styles.map((s) => {
+      const stylePlans = plans.filter((p) => matchProductionPlanToStyle(p, s));
+      return computeStyleProductionMetrics(s, stylePlans);
+    });
   }, [styles, plans]);
 
   const styleMetricsById = useMemo(() => {
@@ -1805,8 +1751,11 @@ export function ProductionManagement({
     if (!nextDate) return;
     setPlanDate(nextDate);
     setCalendarMonth(nextDate.slice(0, 7));
-    if (nextDate >= todayStr) {
+    if (isSuperAdmin || nextDate >= todayStr) {
       setScheduleDate(nextDate);
+      if (nextDate >= todayStr) {
+        setSchedulePastActualQty('0');
+      }
     }
     setIsCalendarOpen(false);
   };
@@ -1814,7 +1763,8 @@ export function ProductionManagement({
   const handleSchedulePlanSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (scheduleDate < todayStr) {
+    const isPastDateSchedule = scheduleDate < todayStr;
+    if (isPastDateSchedule && !isSuperAdmin) {
       showError('You can only schedule new production plans for Today or Future dates.');
       return;
     }
@@ -1907,6 +1857,15 @@ export function ProductionManagement({
       return;
     }
 
+    const parsedPastActualQty =
+      isSuperAdmin && isPastDateSchedule
+        ? Math.max(0, Math.round(Number(schedulePastActualQty) || 0))
+        : 0;
+    if (parsedPastActualQty > 500000) {
+      showError('Actual Done Qty must be between 0 and 500,000 Pcs.');
+      return;
+    }
+
     setIsSubmitting(true);
     const res = await saveProductionBlockAction({
       machineId: matchedMachine?.id || null,
@@ -1922,7 +1881,7 @@ export function ProductionManagement({
       startHour: startCol,
       spanHours,
       planQty,
-      actualQty: 0,
+      actualQty: parsedPastActualQty,
       operatorName: validSelectedOp,
       helperName: validSelectedHelp,
     });
@@ -1934,9 +1893,11 @@ export function ProductionManagement({
     }
 
     const createdBlock = res.block;
-    setPlans((prev) => [...prev, createdBlock]);
+    const nextPlans = [...plans, createdBlock];
+    setPlans(nextPlans);
     setPlanDate(scheduleDate);
     setCalendarMonth(scheduleDate.slice(0, 7));
+    setSchedulePastActualQty('0');
     setMachines((prev) =>
       prev.map((m) =>
         m.name === planMachineName
@@ -1944,12 +1905,17 @@ export function ProductionManagement({
           : m
       )
     );
+    if (syncCompletedStyleIfNeeded(createdBlock, nextPlans)) {
+      return;
+    }
     showSuccess(
       `Scheduled ${
         selectedPlanStyle.code
           ? `${selectedPlanStyle.code} (${selectedPlanStyle.name})`
           : selectedPlanStyle.name
-      } on ${planMachineName} (${scheduleDate}) [H${startCol}–H${endCol}].`
+      } on ${planMachineName} (${scheduleDate}) [H${startCol}–H${endCol}]${
+        parsedPastActualQty > 0 ? ` • Actual: ${parsedPastActualQty} Pcs` : ''
+      }.`
     );
   };
 
@@ -1965,24 +1931,12 @@ export function ProductionManagement({
     );
     if (!matchedStyle) return false;
 
-    const systemDoneForStyle = nextPlans
-      .filter(
-        (p) =>
-          (p.styleId && p.styleId === matchedStyle.id) ||
-          (p.styleCode && p.styleCode === matchedStyle.code) ||
-          p.styleName === matchedStyle.name
-      )
-      .reduce((sum, p) => sum + p.actualQty, 0);
-
-    const manualDoneForStyle = (matchedStyle.sizeBreakdown || []).reduce(
-      (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
-      0
-    );
-    const totalDoneForStyle = systemDoneForStyle + manualDoneForStyle;
+    const stylePlans = nextPlans.filter((p) => matchProductionPlanToStyle(p, matchedStyle));
+    const computed = computeStyleProductionMetrics(matchedStyle, stylePlans);
 
     if (
       matchedStyle.qty > 0 &&
-      totalDoneForStyle >= matchedStyle.qty &&
+      computed.doneQty >= matchedStyle.qty &&
       !matchedStyle.isCompleted
     ) {
       const nowIso = new Date().toISOString();
@@ -1994,7 +1948,7 @@ export function ProductionManagement({
         )
       );
       showSuccess(
-        `Style "${matchedStyle.code ? `${matchedStyle.code} — ` : ''}${matchedStyle.name}" reached 100% (${totalDoneForStyle.toLocaleString()} / ${matchedStyle.qty.toLocaleString()} Pcs) and moved to Done Styles!`
+        `Style "${matchedStyle.code ? `${matchedStyle.code} — ` : ''}${matchedStyle.name}" reached 100% (${computed.doneQty.toLocaleString()} / ${matchedStyle.qty.toLocaleString()} ${computed.isMultiPart ? 'Sets' : 'Pcs'}) and moved to Done Styles!`
       );
       return true;
     }
@@ -3414,13 +3368,22 @@ export function ProductionManagement({
                 {activeStylesMetrics.map(
                   ({
                     style,
+                    isMultiPart,
+                    partCount,
                     orderQty,
                     plannedQty,
+                    startedPlannedSets,
+                    rawPlannedPartPcs,
                     systemDoneQty,
+                    rawSystemDonePartPcs,
                     manualDoneQty,
                     doneQty,
+                    startedDoneQty,
+                    incompleteDoneSets,
                     remaining,
                     sizeMetrics,
+                    partMetrics,
+                    missingNoteText,
                   }) => (
                     <div
                       key={style.id}
@@ -3431,9 +3394,16 @@ export function ProductionManagement({
                           <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider truncate">
                             {style.company}
                           </span>
-                          <span className="text-[10px] font-mono font-extrabold text-persian-600">
-                            {style.code}
-                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {isMultiPart && (
+                              <span className="text-[8.5px] font-extrabold px-1.5 py-0.2 rounded bg-persian-50 text-persian-800 border border-persian-200">
+                                {partCount} Parts = 1 Set
+                              </span>
+                            )}
+                            <span className="text-[10px] font-mono font-extrabold text-persian-600">
+                              {style.code}
+                            </span>
+                          </div>
                         </div>
                         <h4
                           className="font-extrabold text-slate-800 text-xs truncate mt-0.5"
@@ -3443,27 +3413,43 @@ export function ProductionManagement({
                         </h4>
                         {sizeMetrics.length > 0 && (
                           <div className="flex flex-wrap gap-1 mt-1.5">
-                            {sizeMetrics.map((sm) => (
-                              <span
-                                key={sm.size}
-                                title={`Size ${sm.size} — Order: ${sm.orderQty} | Total Done: ${sm.doneQty} (System: ${sm.systemDoneQty} + Admin: ${sm.manualDoneQty}) | Remaining: ${sm.remainingQty}`}
-                                className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${
-                                  sm.isSizeDone
-                                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                                    : sm.doneQty > 0
-                                    ? 'bg-amber-50 text-amber-900 border-amber-200'
-                                    : 'bg-slate-100 text-slate-600 border-slate-200/70'
-                                }`}
-                              >
-                                <span>
-                                  {sm.size}:{' '}
-                                  {sm.doneQty > 0
-                                    ? `${sm.doneQty}/${sm.orderQty}`
-                                    : sm.orderQty}
+                            {sizeMetrics.map((sm) => {
+                              const hasStartedActivity =
+                                sm.doneQty > 0 || (isMultiPart && sm.startedDoneQty > 0);
+                              const missingTitle =
+                                sm.missingParts.length > 0
+                                  ? ` | Missing: ${sm.missingParts
+                                      .map((mp) => `${mp.partName} (-${mp.missingQty})`)
+                                      .join(', ')}`
+                                  : '';
+                              return (
+                                <span
+                                  key={sm.size}
+                                  title={`Size ${sm.size} — Order: ${sm.orderQty} | Complete Sets Done: ${sm.doneQty} (System: ${sm.systemDoneQty} + Admin: ${sm.manualDoneQty})${isMultiPart && sm.startedDoneQty > sm.doneQty ? ` | Started Sets: ${sm.startedDoneQty}` : ''} | Remaining: ${sm.remainingQty}${missingTitle}`}
+                                  className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${
+                                    sm.isSizeDone
+                                      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                      : hasStartedActivity
+                                      ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                      : 'bg-slate-100 text-slate-600 border-slate-200/70'
+                                  }`}
+                                >
+                                  <span>
+                                    {sm.size}:{' '}
+                                    {hasStartedActivity
+                                      ? `${sm.doneQty}/${sm.orderQty}${
+                                          isMultiPart && sm.startedDoneQty > sm.doneQty
+                                            ? ` (${sm.startedDoneQty} max)`
+                                            : ''
+                                        }`
+                                      : sm.orderQty}
+                                  </span>
+                                  {sm.isSizeDone && (
+                                    <Check className="w-2.5 h-2.5 text-emerald-700" />
+                                  )}
                                 </span>
-                                {sm.isSizeDone && <Check className="w-2.5 h-2.5 text-emerald-700" />}
-                              </span>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -3472,49 +3458,151 @@ export function ProductionManagement({
                         <div className="grid grid-cols-2 gap-2 text-xs">
                           <div className="bg-blue-50/60 p-2 rounded-lg border border-blue-100">
                             <span className="text-[9px] font-bold text-slate-400 block uppercase">
-                              Order Qty
+                              {isMultiPart ? 'Order (Sets)' : 'Order Qty'}
                             </span>
                             <span className="font-black text-persian-800 text-sm font-mono">
                               {orderQty.toLocaleString()}
                             </span>
                           </div>
-                          <div className="bg-amber-50/60 p-2 rounded-lg border border-amber-100">
+                          <div
+                            className="bg-amber-50/60 p-2 rounded-lg border border-amber-100"
+                            title={
+                              isMultiPart
+                                ? `Complete Planned Sets: ${plannedQty.toLocaleString()} • Started Sets: ${startedPlannedSets.toLocaleString()} • Raw Part Pcs: ${rawPlannedPartPcs.toLocaleString()}`
+                                : undefined
+                            }
+                          >
                             <span className="text-[9px] font-bold text-amber-700/85 block uppercase">
-                              Planned Qty
+                              {isMultiPart ? 'Planned (Sets)' : 'Planned Qty'}
                             </span>
                             <span className="font-black text-amber-600 text-sm font-mono">
                               {plannedQty.toLocaleString()}
                             </span>
+                            {isMultiPart && (rawPlannedPartPcs > 0 || startedPlannedSets > plannedQty) && (
+                              <span className="block text-[8.5px] font-semibold text-amber-800/80 leading-tight mt-0.5">
+                                {startedPlannedSets > plannedQty
+                                  ? `${startedPlannedSets} started • `
+                                  : ''}
+                                {rawPlannedPartPcs.toLocaleString()} part pcs
+                              </span>
+                            )}
                           </div>
                           <div
                             className="bg-emerald-50/60 p-2 rounded-lg border border-emerald-100"
                             title={
-                              manualDoneQty > 0
+                              isMultiPart
+                                ? `Complete Sets Done: ${doneQty.toLocaleString()} (Sys ${systemDoneQty} + Adm ${manualDoneQty}) • Started: ${startedDoneQty.toLocaleString()} • Raw Part Pcs: ${rawSystemDonePartPcs.toLocaleString()}`
+                                : manualDoneQty > 0
                                 ? `System Blocks Done: ${systemDoneQty.toLocaleString()} Pcs + Admin Unrecorded Done: ${manualDoneQty.toLocaleString()} Pcs`
                                 : undefined
                             }
                           >
                             <span className="text-[9px] font-bold text-emerald-700/85 block uppercase">
-                              Done Qty
+                              {isMultiPart ? 'Done (Sets)' : 'Done Qty'}
                             </span>
                             <span className="font-black text-emerald-600 text-sm font-mono">
                               {doneQty.toLocaleString()}
                             </span>
-                            {manualDoneQty > 0 && (
-                              <span className="block text-[8.5px] font-semibold text-emerald-700/80 leading-tight mt-0.5">
-                                Sys {systemDoneQty} + Adm {manualDoneQty}
-                              </span>
+                            {isMultiPart ? (
+                              (rawSystemDonePartPcs > 0 || manualDoneQty > 0) && (
+                                <span className="block text-[8.5px] font-semibold text-emerald-800/80 leading-tight mt-0.5">
+                                  {manualDoneQty > 0 ? `Sys ${systemDoneQty}+Adm ${manualDoneQty} • ` : ''}
+                                  {rawSystemDonePartPcs.toLocaleString()} part pcs
+                                </span>
+                              )
+                            ) : (
+                              manualDoneQty > 0 && (
+                                <span className="block text-[8.5px] font-semibold text-emerald-700/80 leading-tight mt-0.5">
+                                  Sys {systemDoneQty} + Adm {manualDoneQty}
+                                </span>
+                              )
                             )}
                           </div>
                           <div className="bg-indigo-50/60 p-2 rounded-lg border border-indigo-100">
                             <span className="text-[9px] font-bold text-indigo-700/85 block uppercase">
-                              Remaining
+                              {isMultiPart ? 'Rem. (Sets)' : 'Remaining'}
                             </span>
                             <span className="font-black text-indigo-600 text-sm font-mono">
                               {remaining.toLocaleString()}
                             </span>
                           </div>
                         </div>
+
+                        {(() => {
+                          const deliv = deliveredSetsByStyleId.get(style.id);
+                          const delivQty = deliv?.deliveredSets || 0;
+                          const remToDeliver = Math.max(0, orderQty - delivQty);
+                          return (
+                            <div
+                              className="bg-teal-50/75 px-2.5 py-1.5 rounded-lg border border-teal-200 flex items-center justify-between gap-2"
+                              title={
+                                deliv?.isMultiPart
+                                  ? deliv.missingNoteText
+                                  : `Gate Pass Delivered Out: ${delivQty.toLocaleString()} Pcs`
+                              }
+                            >
+                              <div className="min-w-0">
+                                <span className="text-[9px] font-extrabold text-teal-800 block uppercase">
+                                  Delivered Qty (Gate Pass)
+                                </span>
+                                <span className="text-[8.5px] font-semibold text-teal-700/90 block truncate">
+                                  Rem to Deliver: {remToDeliver.toLocaleString()}
+                                  {deliv && deliv.incompleteOutSets > 0
+                                    ? ` • +${deliv.incompleteOutSets} partial`
+                                    : deliv && isMultiPart && deliv.rawOutPartPcs > 0
+                                    ? ` • ${deliv.rawOutPartPcs.toLocaleString()} part pcs`
+                                    : ''}
+                                </span>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <span className="font-black text-teal-700 text-sm font-mono">
+                                  {delivQty.toLocaleString()}
+                                </span>
+                                <span className="text-[9.5px] font-bold text-teal-700 ml-1">
+                                  {isMultiPart ? 'Sets' : 'Pcs'}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        {isMultiPart && partMetrics.length > 0 && (
+                          <div className="space-y-1 pt-0.5">
+                            <div className="flex flex-wrap gap-1">
+                              {partMetrics.map((pm) => (
+                                <span
+                                  key={pm.partName}
+                                  title={`${pm.partName}: Done ${pm.doneQty} / Order ${pm.orderQty} (Planned: ${pm.plannedQty})`}
+                                  className={`px-1.5 py-0.5 rounded border font-mono text-[8.5px] font-bold ${
+                                    pm.missingForStartedDone > 0
+                                      ? 'bg-amber-50 border-amber-300 text-amber-900'
+                                      : pm.doneQty >= pm.orderQty && pm.orderQty > 0
+                                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                      : pm.doneQty > 0 || pm.plannedQty > 0
+                                      ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                                      : 'bg-slate-50 border-slate-200 text-slate-500'
+                                  }`}
+                                >
+                                  {pm.partName}: {pm.doneQty}
+                                  {pm.missingForStartedDone > 0
+                                    ? ` (-${pm.missingForStartedDone})`
+                                    : ''}
+                                </span>
+                              ))}
+                            </div>
+                            {startedDoneQty > 0 && (
+                              <div
+                                className={`px-2 py-1 rounded-lg border text-[9px] font-bold leading-snug ${
+                                  incompleteDoneSets > 0
+                                    ? 'bg-amber-50 border-amber-300 text-amber-950'
+                                    : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                }`}
+                              >
+                                {missingNoteText}
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         {isSuperAdmin && (
                           <button
@@ -3540,10 +3628,18 @@ export function ProductionManagement({
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3 border-b border-slate-100 pb-2">
               <h3
                 id={`${uid}-schedule-form-title`}
-                className="text-xs font-extrabold text-slate-700 uppercase tracking-wider flex items-center gap-2"
+                className="text-xs font-extrabold text-slate-700 uppercase tracking-wider flex flex-wrap items-center gap-2"
               >
                 <Plus className="w-4 h-4 text-persian-500" />
-                Schedule New Production Plan (Today or Future Dates)
+                <span>
+                  Schedule New Production Plan (
+                  {isSuperAdmin ? 'Past, Today or Future Dates' : 'Today or Future Dates'})
+                </span>
+                {isSuperAdmin && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-300 text-amber-900 text-[9.5px] font-extrabold normal-case">
+                    Admin Backdate Enabled
+                  </span>
+                )}
               </h3>
               <span className="text-[11px] text-rose-600 font-semibold">
                 * Connected to Machine CRUD, Company CRUD, Style Master &amp; Employee Registry
@@ -3568,7 +3664,7 @@ export function ProductionManagement({
                     id={`${uid}-plan-date`}
                     name="planDate"
                     type="date"
-                    min={todayStr}
+                    min={isSuperAdmin ? undefined : todayStr}
                     value={scheduleDate}
                     onChange={(e) => {
                       const next = e.target.value;
@@ -3576,10 +3672,17 @@ export function ProductionManagement({
                       if (next) {
                         setPlanDate(next);
                         setCalendarMonth(next.slice(0, 7));
+                        if (next >= todayStr) {
+                          setSchedulePastActualQty('0');
+                        }
                       }
                     }}
                     required
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-semibold outline-none focus:border-persian-500"
+                    className={`w-full border rounded-lg p-2 text-xs font-semibold outline-none focus:border-persian-500 ${
+                      isSuperAdmin && scheduleDate < todayStr
+                        ? 'bg-amber-50 border-amber-400 text-amber-950'
+                        : 'bg-slate-50 border-slate-300'
+                    }`}
                   />
                 </div>
 
@@ -3706,6 +3809,37 @@ export function ProductionManagement({
                 </div>
               </div>
 
+              {/* ADMIN PAST-DATE BACKFILL BAR (Appears automatically when Super Admin picks a past date) */}
+              {isSuperAdmin && scheduleDate < todayStr && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 rounded-xl bg-amber-50 border border-amber-300 text-xs">
+                  <div className="flex items-center gap-2 text-amber-950 font-bold">
+                    <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      Admin Backdate Mode ({scheduleDate}): Parana dawasakata plan ekak add karanawa — awashya nam Actual Done Qty eka danma danna puluwan.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor={`${uid}-past-actual-qty`}
+                      className="text-[10.5px] font-extrabold text-amber-900 whitespace-nowrap"
+                    >
+                      Actual Done Qty (Optional):
+                    </label>
+                    <input
+                      id={`${uid}-past-actual-qty`}
+                      name="pastActualQty"
+                      type="number"
+                      min={0}
+                      max={500000}
+                      value={schedulePastActualQty}
+                      onFocus={(e) => e.currentTarget.select()}
+                      onChange={(e) => setSchedulePastActualQty(e.target.value)}
+                      className="w-28 bg-white border border-amber-400 rounded-lg px-2 py-1 text-xs font-black font-mono text-emerald-800 outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* LINE 2 */}
               <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 items-end pt-1">
                 <div>
@@ -3771,12 +3905,28 @@ export function ProductionManagement({
                         const sm = sMetric?.sizeMetrics.find(
                           (item) => item.size.toUpperCase() === sz.size.toUpperCase()
                         );
-                        const labelText =
-                          sm && sm.doneQty > 0
-                            ? sm.isSizeDone
-                              ? `${sz.size} (${sm.doneQty}/${sz.qty} Pcs • ✓ DONE)`
-                              : `${sz.size} (Rem: ${sm.remainingQty.toLocaleString()} / ${sz.qty.toLocaleString()} Pcs)`
-                            : `${sz.size} (${sz.qty.toLocaleString()} Pcs)`;
+                        const pm =
+                          sMetric?.isMultiPart && planPartName
+                            ? sMetric.partMetrics.find(
+                                (p) =>
+                                  p.partName.trim().toLowerCase() ===
+                                  planPartName.trim().toLowerCase()
+                              )
+                            : undefined;
+                        const partSz = pm?.bySize.get(sz.size.trim().toUpperCase());
+                        let labelText = `${sz.size} (${sz.qty.toLocaleString()} Pcs)`;
+                        if (sMetric?.isMultiPart && partSz) {
+                          labelText =
+                            partSz.doneQty > 0
+                              ? `${sz.size} (${planPartName}: ${partSz.doneQty}/${sz.qty}${
+                                  partSz.doneQty >= sz.qty ? ' ✓' : ` • Rem ${partSz.remainingQty}`
+                                } | Sets: ${sm?.doneQty || 0}/${sz.qty})`
+                              : `${sz.size} (${planPartName}: 0/${sz.qty} • Sets: ${sm?.doneQty || 0}/${sz.qty})`;
+                        } else if (sm && sm.doneQty > 0) {
+                          labelText = sm.isSizeDone
+                            ? `${sz.size} (${sm.doneQty}/${sz.qty} Pcs • ✓ DONE)`
+                            : `${sz.size} (Rem: ${sm.remainingQty.toLocaleString()} / ${sz.qty.toLocaleString()} Pcs)`;
+                        }
                         return (
                           <option key={sz.size} value={sz.size}>
                             {labelText}
@@ -5961,11 +6111,16 @@ export function ProductionManagement({
                     activeStylesMetrics.map(
                       ({
                         style: s,
+                        isMultiPart,
+                        partCount,
                         doneQty,
                         systemDoneQty,
+                        rawSystemDonePartPcs,
                         manualDoneQty,
                         orderQty,
                         sizeMetrics,
+                        missingNoteText,
+                        incompleteDoneSets,
                       }) => {
                         const totalThreads = s.parts.reduce((sum, p) => sum + p.threads.length, 0);
                         const pct =
@@ -5984,7 +6139,7 @@ export function ProductionManagement({
                             <td className="p-4 font-semibold text-slate-600">{s.fabric}</td>
                             <td className="p-4">
                               <div className="font-mono font-bold text-persian-800">
-                                {s.qty.toLocaleString()} Pcs
+                                {s.qty.toLocaleString()} {isMultiPart ? 'Sets' : 'Pcs'}
                               </div>
                               {sizeMetrics.length > 0 && (
                                 <div className="flex flex-wrap gap-1 mt-1">
@@ -5995,14 +6150,14 @@ export function ProductionManagement({
                                       className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${
                                         sm.isSizeDone
                                           ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                                          : sm.doneQty > 0
+                                          : sm.doneQty > 0 || (isMultiPart && sm.startedDoneQty > 0)
                                           ? 'bg-amber-50 text-amber-900 border-amber-200'
                                           : 'bg-persian-50 text-persian-800 border-persian-200'
                                       }`}
                                     >
                                       <span>
                                         {sm.size}:{' '}
-                                        {sm.doneQty > 0
+                                        {sm.doneQty > 0 || (isMultiPart && sm.startedDoneQty > 0)
                                           ? `${sm.doneQty}/${sm.orderQty}`
                                           : sm.orderQty}
                                       </span>
@@ -6014,19 +6169,41 @@ export function ProductionManagement({
                                 </div>
                               )}
                             </td>
-                            <td className="p-4 font-mono text-xs">
+                            <td className="p-4 font-mono text-xs whitespace-normal min-w-[200px]">
                               <div>
                                 <span className="font-bold text-emerald-700">
                                   {doneQty.toLocaleString()}
                                 </span>{' '}
-                                / {orderQty.toLocaleString()} Pcs ({pct}%)
+                                / {orderQty.toLocaleString()} {isMultiPart ? 'Sets' : 'Pcs'} ({pct}%)
                               </div>
-                              {manualDoneQty > 0 && (
+                              {(manualDoneQty > 0 || (isMultiPart && rawSystemDonePartPcs > 0)) && (
                                 <div className="text-[10px] text-slate-500 font-semibold mt-0.5">
-                                  Sys: {systemDoneQty.toLocaleString()} + Admin:{' '}
-                                  {manualDoneQty.toLocaleString()}
+                                  {manualDoneQty > 0
+                                    ? `Sys: ${systemDoneQty.toLocaleString()} + Admin: ${manualDoneQty.toLocaleString()}`
+                                    : ''}
+                                  {isMultiPart && rawSystemDonePartPcs > 0
+                                    ? `${manualDoneQty > 0 ? ' • ' : ''}${rawSystemDonePartPcs.toLocaleString()} part pcs (${partCount} parts)`
+                                    : ''}
                                 </div>
                               )}
+                              {isMultiPart && incompleteDoneSets > 0 && (
+                                <div className="text-[10px] font-sans font-bold text-amber-800 mt-0.5">
+                                  {missingNoteText}
+                                </div>
+                              )}
+                              {(() => {
+                                const deliv = deliveredSetsByStyleId.get(s.id);
+                                const delivQty = deliv?.deliveredSets || 0;
+                                return (
+                                  <div className="text-[10px] font-sans font-bold text-teal-700 mt-0.5">
+                                    Delivered (GP): {delivQty.toLocaleString()}{' '}
+                                    {isMultiPart ? 'Sets' : 'Pcs'}
+                                    {deliv && deliv.incompleteOutSets > 0
+                                      ? ` (+${deliv.incompleteOutSets} partial)`
+                                      : ''}
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td className="p-4 font-black text-emerald-600 font-mono">
                               {s.currency} {Number(s.price || 0).toFixed(2)}
@@ -7478,12 +7655,28 @@ export function ProductionManagement({
                         const sm = sMetric?.sizeMetrics.find(
                           (item) => item.size.toUpperCase() === sz.size.toUpperCase()
                         );
-                        const labelText =
-                          sm && sm.doneQty > 0
-                            ? sm.isSizeDone
-                              ? `${sz.size} (${sm.doneQty}/${sz.qty} Pcs • ✓ DONE)`
-                              : `${sz.size} (Rem: ${sm.remainingQty.toLocaleString()} / ${sz.qty.toLocaleString()} Pcs)`
-                            : `${sz.size} ({sz.qty.toLocaleString()} Pcs)`;
+                        const pm =
+                          sMetric?.isMultiPart && modalPartName
+                            ? sMetric.partMetrics.find(
+                                (p) =>
+                                  p.partName.trim().toLowerCase() ===
+                                  modalPartName.trim().toLowerCase()
+                              )
+                            : undefined;
+                        const partSz = pm?.bySize.get(sz.size.trim().toUpperCase());
+                        let labelText = `${sz.size} (${sz.qty.toLocaleString()} Pcs)`;
+                        if (sMetric?.isMultiPart && partSz) {
+                          labelText =
+                            partSz.doneQty > 0
+                              ? `${sz.size} (${modalPartName}: ${partSz.doneQty}/${sz.qty}${
+                                  partSz.doneQty >= sz.qty ? ' ✓' : ` • Rem ${partSz.remainingQty}`
+                                } | Sets: ${sm?.doneQty || 0}/${sz.qty})`
+                              : `${sz.size} (${modalPartName}: 0/${sz.qty} • Sets: ${sm?.doneQty || 0}/${sz.qty})`;
+                        } else if (sm && sm.doneQty > 0) {
+                          labelText = sm.isSizeDone
+                            ? `${sz.size} (${sm.doneQty}/${sz.qty} Pcs • ✓ DONE)`
+                            : `${sz.size} (Rem: ${sm.remainingQty.toLocaleString()} / ${sz.qty.toLocaleString()} Pcs)`;
+                        }
                         return (
                           <option key={sz.size} value={sz.size}>
                             {labelText}
@@ -7740,18 +7933,22 @@ export function ProductionManagement({
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
                     <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-2.5">
                       <span className="text-[9px] font-extrabold uppercase text-slate-500 block">
-                        Style Order Qty
+                        {sizeDoneTargetMetric.isMultiPart ? 'Style Order (Sets)' : 'Style Order Qty'}
                       </span>
                       <span className="font-black text-persian-900 text-sm font-mono">
-                        {sizeDoneTargetMetric.orderQty.toLocaleString()} Pcs
+                        {sizeDoneTargetMetric.orderQty.toLocaleString()}{' '}
+                        {sizeDoneTargetMetric.isMultiPart ? 'Sets' : 'Pcs'}
                       </span>
                     </div>
                     <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
                       <span className="text-[9px] font-extrabold uppercase text-slate-500 block">
-                        System Blocks Done
+                        {sizeDoneTargetMetric.isMultiPart
+                          ? 'System Complete Sets'
+                          : 'System Blocks Done'}
                       </span>
                       <span className="font-black text-slate-800 text-sm font-mono">
-                        {sizeDoneTargetMetric.systemDoneQty.toLocaleString()} Pcs
+                        {sizeDoneTargetMetric.systemDoneQty.toLocaleString()}{' '}
+                        {sizeDoneTargetMetric.isMultiPart ? 'Sets' : 'Pcs'}
                       </span>
                     </div>
                     <div className="bg-amber-50/80 border border-amber-200 rounded-xl p-2.5">

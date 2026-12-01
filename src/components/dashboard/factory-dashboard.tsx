@@ -9,6 +9,10 @@ import { fetchInventoryCloudAction, fetchNeedleCloudAction } from '@/actions/ope
 import { fetchApprovalRequestsAction } from '@/actions/admin-users';
 import type { ErpModuleId } from '@/lib/rbac';
 import {
+  computeStyleProductionMetrics,
+  matchProductionPlanToStyle,
+} from '@/lib/production-set-metrics';
+import {
   AlertTriangle,
   Users,
   Cpu,
@@ -190,18 +194,10 @@ export function FactoryDashboard({
     const doneStyleNames = new Set<string>();
 
     for (const s of styles) {
-      const stylePlans = plans.filter(
-        (p) =>
-          (p.styleId && p.styleId === s.id) ||
-          (p.styleCode && s.code && p.styleCode === s.code) ||
-          p.styleName.trim().toLowerCase() === s.name.trim().toLowerCase()
-      );
-      const planned = stylePlans.reduce((sum, p) => sum + p.planQty, 0);
-      const manualDone = (s.sizeBreakdown || []).reduce(
-        (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
-        0
-      );
-      const done = stylePlans.reduce((sum, p) => sum + p.actualQty, 0) + manualDone;
+      const stylePlans = plans.filter((p) => matchProductionPlanToStyle(p, s));
+      const metrics = computeStyleProductionMetrics(s, stylePlans);
+      const planned = metrics.plannedQty;
+      const done = metrics.doneQty;
 
       const qualityDone = qualityBlocks
         .filter(
@@ -215,7 +211,7 @@ export function FactoryDashboard({
       const isDone =
         s.isCompleted === true ||
         (s.qty > 0 && done >= s.qty) ||
-        (s.qty > 0 && qualityDone >= s.qty);
+        (s.qty > 0 && !metrics.isMultiPart && qualityDone >= s.qty);
 
       if (isDone) {
         doneStyleIds.add(s.id);
