@@ -197,7 +197,11 @@ export function FactoryDashboard({
           p.styleName.trim().toLowerCase() === s.name.trim().toLowerCase()
       );
       const planned = stylePlans.reduce((sum, p) => sum + p.planQty, 0);
-      const done = stylePlans.reduce((sum, p) => sum + p.actualQty, 0);
+      const manualDone = (s.sizeBreakdown || []).reduce(
+        (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
+        0
+      );
+      const done = stylePlans.reduce((sum, p) => sum + p.actualQty, 0) + manualDone;
 
       const qualityDone = qualityBlocks
         .filter(

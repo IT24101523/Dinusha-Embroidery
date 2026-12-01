@@ -19,11 +19,13 @@ import {
   deleteMachineAction,
   saveStyleAction,
   toggleStyleCompletedAction,
+  updateStyleSizeDoneQtyAction,
   deleteStyleAction,
   saveProductionBlockAction,
   deleteProductionBlockAction,
   fetchProductionBundleAction,
 } from '@/actions/production';
+import type { UserRole } from '@/db/schema/users';
 import { NeedleTypeItem } from '@/components/needle/needle-management';
 import { NormalInventoryItem } from '@/components/inventory/normal-inventory-management';
 import {
@@ -63,6 +65,8 @@ import {
   Calendar,
   Maximize2,
   Minimize2,
+  ShieldCheck,
+  SlidersHorizontal,
 } from 'lucide-react';
 
 const STORAGE_COMPANIES_KEY = 'dinusha_companies_master';
@@ -188,6 +192,19 @@ interface ProductionManagementProps {
   initialBundle: ProductionBundle;
   onBundleChange?: (bundle: ProductionBundle) => void;
   externalSubTab?: ProductionSubTab;
+  userRole?: UserRole | null;
+  userLabel?: string | null;
+}
+
+interface StyleSizeProgressMetric {
+  size: string;
+  orderQty: number;
+  plannedQty: number;
+  systemDoneQty: number;
+  manualDoneQty: number;
+  doneQty: number;
+  remainingQty: number;
+  isSizeDone: boolean;
 }
 
 function createEmptyPart(defaultNeedle = '', defaultBacking = 'No Backing'): StylePartItem {
@@ -205,7 +222,9 @@ export function ProductionManagement({
   initialBundle,
   onBundleChange,
   externalSubTab,
+  userRole = null,
 }: ProductionManagementProps) {
+  const isSuperAdmin = userRole === 'SUPER_ADMIN';
   const uid = useId();
   const todayStr = useMemo(
     () =>
@@ -1177,11 +1196,16 @@ export function ProductionManagement({
       return;
     }
 
-    const cleanedSizes = draftSizes
-      .map((sz) => ({
-        size: sz.size.trim(),
-        qty: Math.max(0, Math.round(Number(sz.qty) || 0)),
-      }))
+    const cleanedSizes: StyleSizeItem[] = draftSizes
+      .map((sz) => {
+        const szQty = Math.max(0, Math.round(Number(sz.qty) || 0));
+        const szManual = Math.min(szQty, Math.max(0, Math.round(Number(sz.manualDoneQty) || 0)));
+        return {
+          size: sz.size.trim(),
+          qty: szQty,
+          ...(szManual > 0 ? { manualDoneQty: szManual } : {}),
+        };
+      })
       .filter((sz) => sz.size && sz.qty > 0);
 
     if (cleanedSizes.length === 0) {
@@ -1388,7 +1412,7 @@ export function ProductionManagement({
     }
   }, [companies, planCompany]);
 
-  // Aggregate Per-Style Order & Production Breakdown across ALL plans
+  // Aggregate Per-Style & Per-Size Order & Production Breakdown across ALL plans + Admin Manual Done Qty
   const styleMetricsMap = useMemo(() => {
     const map = new Map<
       string,
@@ -1396,22 +1420,34 @@ export function ProductionManagement({
         style: StyleMasterEntity;
         orderQty: number;
         plannedQty: number;
+        systemDoneQty: number;
+        manualDoneQty: number;
         doneQty: number;
         remaining: number;
         lastPlanDate: string;
         isDone: boolean;
+        sizeMetrics: StyleSizeProgressMetric[];
+        planBySizeKey: Map<string, { planned: number; sysDone: number }>;
       }
     >();
 
     for (const s of styles) {
+      const manualDoneTotal = (s.sizeBreakdown || []).reduce(
+        (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
+        0
+      );
       map.set(s.id, {
         style: s,
         orderQty: s.qty,
         plannedQty: 0,
-        doneQty: 0,
-        remaining: s.qty,
+        systemDoneQty: 0,
+        manualDoneQty: manualDoneTotal,
+        doneQty: manualDoneTotal,
+        remaining: Math.max(0, s.qty - manualDoneTotal),
         lastPlanDate: s.completedAt ? s.completedAt.split('T')[0] : '',
         isDone: s.isCompleted === true,
+        sizeMetrics: [],
+        planBySizeKey: new Map(),
       });
     }
 
@@ -1425,15 +1461,43 @@ export function ProductionManagement({
         );
       if (matched) {
         matched.plannedQty += p.planQty;
-        matched.doneQty += p.actualQty;
+        matched.systemDoneQty += p.actualQty;
+        matched.doneQty = matched.systemDoneQty + matched.manualDoneQty;
         matched.remaining = Math.max(0, matched.orderQty - matched.doneQty);
         if (!matched.lastPlanDate || p.date > matched.lastPlanDate) {
           matched.lastPlanDate = p.date;
+        }
+        const szKey = String(p.size || '').trim().toUpperCase();
+        if (szKey) {
+          const prevSz = matched.planBySizeKey.get(szKey) || { planned: 0, sysDone: 0 };
+          prevSz.planned += p.planQty;
+          prevSz.sysDone += p.actualQty;
+          matched.planBySizeKey.set(szKey, prevSz);
         }
       }
     }
 
     for (const item of map.values()) {
+      item.sizeMetrics = (item.style.sizeBreakdown || []).map((sz) => {
+        const szKey = sz.size.trim().toUpperCase();
+        const planBucket = item.planBySizeKey.get(szKey);
+        const sysDone = planBucket ? planBucket.sysDone : 0;
+        const planned = planBucket ? planBucket.planned : 0;
+        const manualDone = Math.max(0, Math.round(Number(sz.manualDoneQty || 0)));
+        const totalSzDone = sysDone + manualDone;
+        const szRem = Math.max(0, sz.qty - totalSzDone);
+        return {
+          size: sz.size,
+          orderQty: sz.qty,
+          plannedQty: planned,
+          systemDoneQty: sysDone,
+          manualDoneQty: manualDone,
+          doneQty: totalSzDone,
+          remainingQty: szRem,
+          isSizeDone: sz.qty > 0 && totalSzDone >= sz.qty,
+        };
+      });
+
       if (item.style.isCompleted || (item.orderQty > 0 && item.doneQty >= item.orderQty)) {
         item.isDone = true;
       }
@@ -1441,6 +1505,14 @@ export function ProductionManagement({
 
     return Array.from(map.values());
   }, [styles, plans]);
+
+  const styleMetricsById = useMemo(() => {
+    const byId = new Map<string, (typeof styleMetricsMap)[number]>();
+    for (const m of styleMetricsMap) {
+      byId.set(m.style.id, m);
+    }
+    return byId;
+  }, [styleMetricsMap]);
 
   const activeStylesMetrics = useMemo(
     () => styleMetricsMap.filter((item) => !item.isDone),
@@ -1585,10 +1657,14 @@ export function ProductionManagement({
         selectedPlanStyle.parts.some((p) => p.name === prev) ? prev : firstPart
       );
       if (selectedPlanStyleSizes.length > 0) {
+        const sMetric = styleMetricsById.get(selectedPlanStyle.id);
+        const firstIncompleteSize =
+          sMetric?.sizeMetrics.find((sm) => sm.remainingQty > 0)?.size ||
+          selectedPlanStyleSizes[0].size;
         setPlanSize((prev) =>
           selectedPlanStyleSizes.some((sz) => sz.size === prev)
             ? prev
-            : selectedPlanStyleSizes[0].size
+            : firstIncompleteSize
         );
       } else {
         setPlanSize('');
@@ -1597,7 +1673,7 @@ export function ProductionManagement({
       setPlanPartName('');
       setPlanSize('');
     }
-  }, [selectedPlanStyle, selectedPlanStyleSizes]);
+  }, [selectedPlanStyle, selectedPlanStyleSizes, styleMetricsById]);
 
   // Sync Operator & Helper in Schedule form to the selected Machine's assigned real operator
   useEffect(() => {
@@ -1889,7 +1965,7 @@ export function ProductionManagement({
     );
     if (!matchedStyle) return false;
 
-    const totalDoneForStyle = nextPlans
+    const systemDoneForStyle = nextPlans
       .filter(
         (p) =>
           (p.styleId && p.styleId === matchedStyle.id) ||
@@ -1897,6 +1973,12 @@ export function ProductionManagement({
           p.styleName === matchedStyle.name
       )
       .reduce((sum, p) => sum + p.actualQty, 0);
+
+    const manualDoneForStyle = (matchedStyle.sizeBreakdown || []).reduce(
+      (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
+      0
+    );
+    const totalDoneForStyle = systemDoneForStyle + manualDoneForStyle;
 
     if (
       matchedStyle.qty > 0 &&
@@ -2621,6 +2703,205 @@ export function ProductionManagement({
     setModalMode('edit');
   };
 
+  // Super Admin Per-Size Unrecorded Done Qty Modal state & handlers
+  const sizeDoneDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [sizeDoneTargetStyleId, setSizeDoneTargetStyleId] = useState<string | null>(null);
+  const [sizeDoneDraftMap, setSizeDoneDraftMap] = useState<Record<string, string>>({});
+  const [sizeDoneNote, setSizeDoneNote] = useState<string>('');
+  const [sizeDoneModalError, setSizeDoneModalError] = useState<string | null>(null);
+
+  const sizeDoneTargetMetric = useMemo(
+    () => (sizeDoneTargetStyleId ? styleMetricsById.get(sizeDoneTargetStyleId) || null : null),
+    [sizeDoneTargetStyleId, styleMetricsById]
+  );
+
+  // Light-dismiss fallback for browsers where HTMLDialogElement.prototype.closedBy is unavailable
+  useEffect(() => {
+    if (typeof HTMLDialogElement === 'undefined' || 'closedBy' in HTMLDialogElement.prototype) {
+      return;
+    }
+    const dialogs = [dialogRef.current, sizeDoneDialogRef.current].filter(
+      (d): d is HTMLDialogElement => Boolean(d)
+    );
+    const cleanups = dialogs.map((dlg) => {
+      let pressedOutside = false;
+      const isOutside = (ev: PointerEvent) => {
+        const r = dlg.getBoundingClientRect();
+        return (
+          ev.clientX < r.left ||
+          ev.clientX > r.right ||
+          ev.clientY < r.top ||
+          ev.clientY > r.bottom
+        );
+      };
+      const onDown = (ev: PointerEvent) => {
+        pressedOutside = ev.target === dlg && isOutside(ev);
+      };
+      const onUp = (ev: PointerEvent) => {
+        if (pressedOutside && ev.target === dlg && isOutside(ev)) {
+          dlg.close();
+        }
+        pressedOutside = false;
+      };
+      dlg.addEventListener('pointerdown', onDown);
+      dlg.addEventListener('pointerup', onUp);
+      return () => {
+        dlg.removeEventListener('pointerdown', onDown);
+        dlg.removeEventListener('pointerup', onUp);
+      };
+    });
+    return () => cleanups.forEach((fn) => fn());
+  }, []);
+
+  const openSizeDoneModal = (style: StyleMasterEntity) => {
+    if (!isSuperAdmin) return;
+    const nextDraft: Record<string, string> = {};
+    for (const sz of style.sizeBreakdown || []) {
+      nextDraft[sz.size] = String(Math.max(0, Math.round(Number(sz.manualDoneQty || 0))));
+    }
+    setSizeDoneTargetStyleId(style.id);
+    setSizeDoneDraftMap(nextDraft);
+    setSizeDoneNote('');
+    setSizeDoneModalError(null);
+    if (sizeDoneDialogRef.current && !sizeDoneDialogRef.current.open) {
+      sizeDoneDialogRef.current.showModal();
+    }
+  };
+
+  const closeSizeDoneModal = () => {
+    if (sizeDoneDialogRef.current && sizeDoneDialogRef.current.open) {
+      sizeDoneDialogRef.current.close();
+    }
+    setSizeDoneTargetStyleId(null);
+    setSizeDoneDraftMap({});
+    setSizeDoneNote('');
+    setSizeDoneModalError(null);
+  };
+
+  const handleSizeManualDraftInput = (sizeLabel: string, rawVal: string) => {
+    setSizeDoneModalError(null);
+    setSizeDoneDraftMap((prev) => ({
+      ...prev,
+      [sizeLabel]: rawVal,
+    }));
+  };
+
+  const handleSizeManualDraftBlur = (sm: StyleSizeProgressMetric) => {
+    const maxManual = Math.max(0, sm.orderQty - sm.systemDoneQty);
+    const rawStr = sizeDoneDraftMap[sm.size] ?? '0';
+    const parsed = Math.round(Number(rawStr) || 0);
+    if (parsed < 0) {
+      setSizeDoneDraftMap((prev) => ({ ...prev, [sm.size]: '0' }));
+      return;
+    }
+    if (parsed > maxManual) {
+      setSizeDoneModalError(
+        `Size "${sm.size}" Order Qty (${sm.orderQty.toLocaleString()} Pcs) walata wada wadiyen Done Qty danna ba! System Done (${sm.systemDoneQty.toLocaleString()}) nisa uparima add karanna puluwan ${maxManual.toLocaleString()} Pcs.`
+      );
+      setSizeDoneDraftMap((prev) => ({ ...prev, [sm.size]: String(maxManual) }));
+      return;
+    }
+    setSizeDoneDraftMap((prev) => ({ ...prev, [sm.size]: String(parsed) }));
+  };
+
+  const handleSizeTotalDoneInput = (sm: StyleSizeProgressMetric, rawTotalStr: string) => {
+    setSizeDoneModalError(null);
+    if (rawTotalStr.trim() === '') {
+      setSizeDoneDraftMap((prev) => ({ ...prev, [sm.size]: '0' }));
+      return;
+    }
+    const maxManual = Math.max(0, sm.orderQty - sm.systemDoneQty);
+    const parsedTotal = Math.round(Number(rawTotalStr) || 0);
+    const derivedManual = Math.max(0, Math.min(maxManual, parsedTotal - sm.systemDoneQty));
+    setSizeDoneDraftMap((prev) => ({
+      ...prev,
+      [sm.size]: String(derivedManual),
+    }));
+  };
+
+  const handleSizeTotalDoneBlur = (sm: StyleSizeProgressMetric, rawTotalStr: string) => {
+    const parsedTotal = Math.round(Number(rawTotalStr) || 0);
+    if (parsedTotal > sm.orderQty) {
+      setSizeDoneModalError(
+        `Size "${sm.size}" Total Done Qty eka Order Qty (${sm.orderQty.toLocaleString()} Pcs) walata wada wadi wenna ba!`
+      );
+    } else if (parsedTotal < sm.systemDoneQty) {
+      setSizeDoneModalError(
+        `Size "${sm.size}" sadaha System Plan Blocks walin danatamath ${sm.systemDoneQty.toLocaleString()} Pcs Done wela thiyenawa.`
+      );
+    }
+  };
+
+  const handleMarkAllSizesFullDone = () => {
+    if (!sizeDoneTargetMetric) return;
+    setSizeDoneModalError(null);
+    const nextDraft: Record<string, string> = {};
+    for (const sm of sizeDoneTargetMetric.sizeMetrics) {
+      nextDraft[sm.size] = String(Math.max(0, sm.orderQty - sm.systemDoneQty));
+    }
+    setSizeDoneDraftMap(nextDraft);
+  };
+
+  const handleResetAllSizeManualDone = () => {
+    if (!sizeDoneTargetMetric) return;
+    setSizeDoneModalError(null);
+    const nextDraft: Record<string, string> = {};
+    for (const sm of sizeDoneTargetMetric.sizeMetrics) {
+      nextDraft[sm.size] = '0';
+    }
+    setSizeDoneDraftMap(nextDraft);
+  };
+
+  const handleSizeDoneModalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !sizeDoneTargetMetric) return;
+
+    const targetStyle = sizeDoneTargetMetric.style;
+    if (!targetStyle.sizeBreakdown || targetStyle.sizeBreakdown.length === 0) {
+      setSizeDoneModalError('Please add sizes for this Style in Style & Parts CRUD first.');
+      return;
+    }
+
+    const sizeUpdates = sizeDoneTargetMetric.sizeMetrics.map((sm) => {
+      const maxManual = Math.max(0, sm.orderQty - sm.systemDoneQty);
+      const rawVal = Math.round(Number(sizeDoneDraftMap[sm.size] ?? sm.manualDoneQty) || 0);
+      const clampedManual = Math.max(0, Math.min(maxManual, rawVal));
+      return {
+        size: sm.size,
+        manualDoneQty: clampedManual,
+      };
+    });
+
+    setIsSubmitting(true);
+    const res = await updateStyleSizeDoneQtyAction({
+      styleId: targetStyle.id,
+      sizeUpdates,
+      note: sizeDoneNote,
+    });
+    setIsSubmitting(false);
+
+    if (!res.success || !res.style) {
+      setSizeDoneModalError(res.error || 'Failed to update per-size Done Quantities.');
+      return;
+    }
+
+    const updatedStyle = res.style;
+    setStyles((prev) => prev.map((s) => (s.id === updatedStyle.id ? updatedStyle : s)));
+    closeSizeDoneModal();
+
+    const newManualSum = (updatedStyle.sizeBreakdown || []).reduce(
+      (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
+      0
+    );
+    const newTotalDone = sizeDoneTargetMetric.systemDoneQty + newManualSum;
+
+    showSuccess(
+      updatedStyle.isCompleted
+        ? `Style "${updatedStyle.code ? `${updatedStyle.code} — ` : ''}${updatedStyle.name}" Size Done Qty updated (${newTotalDone.toLocaleString()} / ${updatedStyle.qty.toLocaleString()} Pcs) & moved to Done Styles!`
+        : `Updated per-size Done Qty for "${updatedStyle.code ? `${updatedStyle.code} — ` : ''}${updatedStyle.name}" (Total Done: ${newTotalDone.toLocaleString()} / ${updatedStyle.qty.toLocaleString()} Pcs).`
+    );
+  };
+
   const saveModalBlock = async (asDuplicate: boolean) => {
     if (!editingBlock) return;
 
@@ -3052,10 +3333,18 @@ export function ProductionManagement({
           {/* Per-Style Summary Cards Section */}
           <section className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-extrabold text-slate-700 uppercase tracking-wider flex items-center gap-2">
-                <Layers className="w-4 h-4 text-persian-500" />
-                Active Style-Wise Order &amp; Production Breakdown Cards ({activeStylesMetrics.length})
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-extrabold text-slate-700 uppercase tracking-wider flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-persian-500" />
+                  Active Style-Wise Order &amp; Production Breakdown Cards ({activeStylesMetrics.length})
+                </h3>
+                {isSuperAdmin && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-300 text-amber-900 text-[10px] font-extrabold">
+                    <ShieldCheck className="w-3 h-3 text-amber-600" />
+                    Super Admin Size Done Edit Enabled
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-2">
                 {doneStylesMetrics.length > 0 && (
                   <button
@@ -3122,76 +3411,126 @@ export function ProductionManagement({
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
-                {activeStylesMetrics.map(({ style, orderQty, plannedQty, doneQty, remaining }) => (
-                  <div
-                    key={style.id}
-                    className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-soft flex flex-col justify-between space-y-2.5"
-                  >
-                    <div className="border-b border-slate-100 pb-1.5">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider truncate">
-                          {style.company}
-                        </span>
-                        <span className="text-[10px] font-mono font-extrabold text-persian-600">
-                          {style.code}
-                        </span>
-                      </div>
-                      <h4
-                        className="font-extrabold text-slate-800 text-xs truncate mt-0.5"
-                        title={style.code ? `${style.code} - ${style.name}` : style.name}
-                      >
-                        {style.name}
-                      </h4>
-                      {style.sizeBreakdown && style.sizeBreakdown.length > 0 && (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {style.sizeBreakdown.map((sz) => (
-                            <span
-                              key={sz.size}
-                              className="text-[9px] font-mono font-bold bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded"
-                            >
-                              {sz.size}: {sz.qty}
-                            </span>
-                          ))}
+                {activeStylesMetrics.map(
+                  ({
+                    style,
+                    orderQty,
+                    plannedQty,
+                    systemDoneQty,
+                    manualDoneQty,
+                    doneQty,
+                    remaining,
+                    sizeMetrics,
+                  }) => (
+                    <div
+                      key={style.id}
+                      className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-soft flex flex-col justify-between space-y-2.5"
+                    >
+                      <div className="border-b border-slate-100 pb-1.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider truncate">
+                            {style.company}
+                          </span>
+                          <span className="text-[10px] font-mono font-extrabold text-persian-600">
+                            {style.code}
+                          </span>
                         </div>
-                      )}
-                    </div>
+                        <h4
+                          className="font-extrabold text-slate-800 text-xs truncate mt-0.5"
+                          title={style.code ? `${style.code} - ${style.name}` : style.name}
+                        >
+                          {style.name}
+                        </h4>
+                        {sizeMetrics.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1.5">
+                            {sizeMetrics.map((sm) => (
+                              <span
+                                key={sm.size}
+                                title={`Size ${sm.size} — Order: ${sm.orderQty} | Total Done: ${sm.doneQty} (System: ${sm.systemDoneQty} + Admin: ${sm.manualDoneQty}) | Remaining: ${sm.remainingQty}`}
+                                className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${
+                                  sm.isSizeDone
+                                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                    : sm.doneQty > 0
+                                    ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                    : 'bg-slate-100 text-slate-600 border-slate-200/70'
+                                }`}
+                              >
+                                <span>
+                                  {sm.size}:{' '}
+                                  {sm.doneQty > 0
+                                    ? `${sm.doneQty}/${sm.orderQty}`
+                                    : sm.orderQty}
+                                </span>
+                                {sm.isSizeDone && <Check className="w-2.5 h-2.5 text-emerald-700" />}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
 
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="bg-blue-50/60 p-2 rounded-lg border border-blue-100">
-                        <span className="text-[9px] font-bold text-slate-400 block uppercase">
-                          Order Qty
-                        </span>
-                        <span className="font-black text-persian-800 text-sm font-mono">
-                          {orderQty.toLocaleString()}
-                        </span>
-                      </div>
-                      <div className="bg-amber-50/60 p-2 rounded-lg border border-amber-100">
-                        <span className="text-[9px] font-bold text-amber-700/85 block uppercase">
-                          Planned Qty
-                        </span>
-                        <span className="font-black text-amber-600 text-sm font-mono">
-                          {plannedQty.toLocaleString()}
-                        </span>
-                      </div>
-                      <div className="bg-emerald-50/60 p-2 rounded-lg border border-emerald-100">
-                        <span className="text-[9px] font-bold text-emerald-700/85 block uppercase">
-                          Done Qty
-                        </span>
-                        <span className="font-black text-emerald-600 text-sm font-mono">
-                          {doneQty.toLocaleString()}
-                        </span>
-                      </div>
-                      <div className="bg-indigo-50/60 p-2 rounded-lg border border-indigo-100">
-                        <span className="text-[9px] font-bold text-indigo-700/85 block uppercase">
-                          Remaining
-                        </span>
-                        <span className="font-black text-indigo-600 text-sm font-mono">
-                          {remaining.toLocaleString()}
-                        </span>
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-2 gap-2 text-xs">
+                          <div className="bg-blue-50/60 p-2 rounded-lg border border-blue-100">
+                            <span className="text-[9px] font-bold text-slate-400 block uppercase">
+                              Order Qty
+                            </span>
+                            <span className="font-black text-persian-800 text-sm font-mono">
+                              {orderQty.toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="bg-amber-50/60 p-2 rounded-lg border border-amber-100">
+                            <span className="text-[9px] font-bold text-amber-700/85 block uppercase">
+                              Planned Qty
+                            </span>
+                            <span className="font-black text-amber-600 text-sm font-mono">
+                              {plannedQty.toLocaleString()}
+                            </span>
+                          </div>
+                          <div
+                            className="bg-emerald-50/60 p-2 rounded-lg border border-emerald-100"
+                            title={
+                              manualDoneQty > 0
+                                ? `System Blocks Done: ${systemDoneQty.toLocaleString()} Pcs + Admin Unrecorded Done: ${manualDoneQty.toLocaleString()} Pcs`
+                                : undefined
+                            }
+                          >
+                            <span className="text-[9px] font-bold text-emerald-700/85 block uppercase">
+                              Done Qty
+                            </span>
+                            <span className="font-black text-emerald-600 text-sm font-mono">
+                              {doneQty.toLocaleString()}
+                            </span>
+                            {manualDoneQty > 0 && (
+                              <span className="block text-[8.5px] font-semibold text-emerald-700/80 leading-tight mt-0.5">
+                                Sys {systemDoneQty} + Adm {manualDoneQty}
+                              </span>
+                            )}
+                          </div>
+                          <div className="bg-indigo-50/60 p-2 rounded-lg border border-indigo-100">
+                            <span className="text-[9px] font-bold text-indigo-700/85 block uppercase">
+                              Remaining
+                            </span>
+                            <span className="font-black text-indigo-600 text-sm font-mono">
+                              {remaining.toLocaleString()}
+                            </span>
+                          </div>
+                        </div>
+
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => openSizeDoneModal(style)}
+                            className="w-full py-1.5 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                            title="Update unrecorded Done Qty for each size of this style"
+                          >
+                            <SlidersHorizontal className="w-3 h-3 text-amber-700" />
+                            <span>Update Size Done Qty</span>
+                          </button>
+                        )}
                       </div>
                     </div>
-                  </div>
-                ))}
+                  )
+                )}
               </div>
             )}
           </section>
@@ -3396,12 +3735,24 @@ export function ProductionManagement({
                 </div>
 
                 <div>
-                  <label
-                    htmlFor={`${uid}-plan-size`}
-                    className="block text-[10px] font-bold text-slate-600 mb-1"
-                  >
-                    Size *
-                  </label>
+                  <div className="flex items-center justify-between gap-1 mb-1">
+                    <label
+                      htmlFor={`${uid}-plan-size`}
+                      className="block text-[10px] font-bold text-slate-600"
+                    >
+                      Size *
+                    </label>
+                    {isSuperAdmin && selectedPlanStyle && (
+                      <button
+                        type="button"
+                        onClick={() => openSizeDoneModal(selectedPlanStyle)}
+                        className="text-[9.5px] font-extrabold text-amber-800 hover:text-amber-950 underline cursor-pointer"
+                        title="Update unrecorded Done Qty per size for this style"
+                      >
+                        Edit Done
+                      </button>
+                    )}
+                  </div>
                   <select
                     id={`${uid}-plan-size`}
                     name="planSize"
@@ -3413,11 +3764,25 @@ export function ProductionManagement({
                     {selectedPlanStyleSizes.length === 0 ? (
                       <option value="">-- Add Sizes in Style CRUD --</option>
                     ) : (
-                      selectedPlanStyleSizes.map((sz) => (
-                        <option key={sz.size} value={sz.size}>
-                          {sz.size} ({sz.qty.toLocaleString()} Pcs)
-                        </option>
-                      ))
+                      selectedPlanStyleSizes.map((sz) => {
+                        const sMetric = selectedPlanStyle
+                          ? styleMetricsById.get(selectedPlanStyle.id)
+                          : undefined;
+                        const sm = sMetric?.sizeMetrics.find(
+                          (item) => item.size.toUpperCase() === sz.size.toUpperCase()
+                        );
+                        const labelText =
+                          sm && sm.doneQty > 0
+                            ? sm.isSizeDone
+                              ? `${sz.size} (${sm.doneQty}/${sz.qty} Pcs • ✓ DONE)`
+                              : `${sz.size} (Rem: ${sm.remainingQty.toLocaleString()} / ${sz.qty.toLocaleString()} Pcs)`
+                            : `${sz.size} (${sz.qty.toLocaleString()} Pcs)`;
+                        return (
+                          <option key={sz.size} value={sz.size}>
+                            {labelText}
+                          </option>
+                        );
+                      })
                     )}
                   </select>
                 </div>
@@ -5593,86 +5958,130 @@ export function ProductionManagement({
                       </td>
                     </tr>
                   ) : (
-                    activeStylesMetrics.map(({ style: s, doneQty, orderQty }) => {
-                      const totalThreads = s.parts.reduce((sum, p) => sum + p.threads.length, 0);
-                      const pct = orderQty > 0 ? Math.min(100, Math.round((doneQty / orderQty) * 100)) : 0;
-                      return (
-                        <tr key={s.id} className="hover:bg-slate-50">
-                          <th scope="row" className="p-4 font-black text-persian-800 bg-white">
-                            {s.code || '—'}
-                          </th>
-                          <td className="p-4">
-                            <span className="bg-slate-200 px-2.5 py-1 rounded text-[10px] font-bold uppercase">
-                              {s.company}
-                            </span>
-                          </td>
-                          <td className="p-4 font-semibold text-slate-800">{s.name}</td>
-                          <td className="p-4 font-semibold text-slate-600">{s.fabric}</td>
-                          <td className="p-4">
-                            <div className="font-mono font-bold text-persian-800">
-                              {s.qty.toLocaleString()} Pcs
-                            </div>
-                            {s.sizeBreakdown && s.sizeBreakdown.length > 0 && (
-                              <div className="flex flex-wrap gap-1 mt-1">
-                                {s.sizeBreakdown.map((sz) => (
-                                  <span
-                                    key={sz.size}
-                                    className="text-[10px] font-mono font-bold bg-persian-50 text-persian-800 border border-persian-200 px-1.5 py-0.5 rounded"
-                                  >
-                                    {sz.size}: {sz.qty}
-                                  </span>
-                                ))}
+                    activeStylesMetrics.map(
+                      ({
+                        style: s,
+                        doneQty,
+                        systemDoneQty,
+                        manualDoneQty,
+                        orderQty,
+                        sizeMetrics,
+                      }) => {
+                        const totalThreads = s.parts.reduce((sum, p) => sum + p.threads.length, 0);
+                        const pct =
+                          orderQty > 0 ? Math.min(100, Math.round((doneQty / orderQty) * 100)) : 0;
+                        return (
+                          <tr key={s.id} className="hover:bg-slate-50">
+                            <th scope="row" className="p-4 font-black text-persian-800 bg-white">
+                              {s.code || '—'}
+                            </th>
+                            <td className="p-4">
+                              <span className="bg-slate-200 px-2.5 py-1 rounded text-[10px] font-bold uppercase">
+                                {s.company}
+                              </span>
+                            </td>
+                            <td className="p-4 font-semibold text-slate-800">{s.name}</td>
+                            <td className="p-4 font-semibold text-slate-600">{s.fabric}</td>
+                            <td className="p-4">
+                              <div className="font-mono font-bold text-persian-800">
+                                {s.qty.toLocaleString()} Pcs
                               </div>
-                            )}
-                          </td>
-                          <td className="p-4 font-mono text-xs">
-                            <span className="font-bold text-emerald-700">
-                              {doneQty.toLocaleString()}
-                            </span>{' '}
-                            / {orderQty.toLocaleString()} Pcs ({pct}%)
-                          </td>
-                          <td className="p-4 font-black text-emerald-600 font-mono">
-                            {s.currency} {Number(s.price || 0).toFixed(2)}
-                          </td>
-                          <td className="p-4 font-mono font-bold text-slate-500 text-xs">
-                            {s.parts.length} Parts / {totalThreads} Threads
-                          </td>
-                          <td className="p-4 text-center space-x-2">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleStyleCompleted(s, true)}
-                              className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
-                              title="Mark this style as Done and move to Done Styles tab"
-                            >
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Mark Done
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenStrikeOff(s.id)}
-                              className="text-persian-600 hover:text-persian-800 border-r border-slate-300 pr-3 font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Printer className="w-3.5 h-3.5" /> Strike-Off
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleEditStyle(s)}
-                              aria-label={`Edit style ${s.code || s.name}`}
-                              className="text-slate-500 hover:text-persian-600 p-1 cursor-pointer"
-                            >
-                              <Pencil className="w-4 h-4 inline" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteStyle(s)}
-                              aria-label={`Delete style ${s.code || s.name}`}
-                              className="text-slate-500 hover:text-rose-600 p-1 cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4 inline" />
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })
+                              {sizeMetrics.length > 0 && (
+                                <div className="flex flex-wrap gap-1 mt-1">
+                                  {sizeMetrics.map((sm) => (
+                                    <span
+                                      key={sm.size}
+                                      title={`Size ${sm.size} — Order: ${sm.orderQty} | Done: ${sm.doneQty} (System: ${sm.systemDoneQty} + Admin: ${sm.manualDoneQty}) | Remaining: ${sm.remainingQty}`}
+                                      className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${
+                                        sm.isSizeDone
+                                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                          : sm.doneQty > 0
+                                          ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                          : 'bg-persian-50 text-persian-800 border-persian-200'
+                                      }`}
+                                    >
+                                      <span>
+                                        {sm.size}:{' '}
+                                        {sm.doneQty > 0
+                                          ? `${sm.doneQty}/${sm.orderQty}`
+                                          : sm.orderQty}
+                                      </span>
+                                      {sm.isSizeDone && (
+                                        <Check className="w-2.5 h-2.5 text-emerald-700" />
+                                      )}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                            <td className="p-4 font-mono text-xs">
+                              <div>
+                                <span className="font-bold text-emerald-700">
+                                  {doneQty.toLocaleString()}
+                                </span>{' '}
+                                / {orderQty.toLocaleString()} Pcs ({pct}%)
+                              </div>
+                              {manualDoneQty > 0 && (
+                                <div className="text-[10px] text-slate-500 font-semibold mt-0.5">
+                                  Sys: {systemDoneQty.toLocaleString()} + Admin:{' '}
+                                  {manualDoneQty.toLocaleString()}
+                                </div>
+                              )}
+                            </td>
+                            <td className="p-4 font-black text-emerald-600 font-mono">
+                              {s.currency} {Number(s.price || 0).toFixed(2)}
+                            </td>
+                            <td className="p-4 font-mono font-bold text-slate-500 text-xs">
+                              {s.parts.length} Parts / {totalThreads} Threads
+                            </td>
+                            <td className="p-4 text-center space-x-2">
+                              {isSuperAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => openSizeDoneModal(s)}
+                                  className="bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                                  title="Update unrecorded per-size Done Qty (Super Admin)"
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5 text-amber-700" /> Size
+                                  Done
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleToggleStyleCompleted(s, true)}
+                                className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                                title="Mark this style as Done and move to Done Styles tab"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Mark Done
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenStrikeOff(s.id)}
+                                className="text-persian-600 hover:text-persian-800 border-r border-slate-300 pr-3 font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Printer className="w-3.5 h-3.5" /> Strike-Off
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleEditStyle(s)}
+                                aria-label={`Edit style ${s.code || s.name}`}
+                                className="text-slate-500 hover:text-persian-600 p-1 cursor-pointer"
+                              >
+                                <Pencil className="w-4 h-4 inline" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteStyle(s)}
+                                aria-label={`Delete style ${s.code || s.name}`}
+                                className="text-slate-500 hover:text-rose-600 p-1 cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4 inline" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      }
+                    )
                   )}
                 </tbody>
               </table>
@@ -5908,85 +6317,100 @@ export function ProductionManagement({
                       </td>
                     </tr>
                   ) : (
-                    filteredDoneStylesMetrics.map(({ style: s, doneQty, orderQty, lastPlanDate }) => {
-                      const effectiveQty = Math.max(doneQty, orderQty);
-                      const totalVal = Number(s.price || 0) * effectiveQty;
-                      const compDate =
-                        (s.completedAt ? s.completedAt.split('T')[0] : '') ||
-                        lastPlanDate ||
-                        todayStr;
-                      return (
-                        <tr key={s.id} className="hover:bg-emerald-50/40">
-                          <th scope="row" className="p-4 font-black text-persian-800 bg-white">
-                            {s.code || '—'}
-                          </th>
-                          <td className="p-4">
-                            <span className="bg-slate-200 px-2.5 py-1 rounded text-[10px] font-bold uppercase">
-                              {s.company}
-                            </span>
-                          </td>
-                          <td className="p-4 font-extrabold text-slate-800">{s.name}</td>
-                          <td className="p-4 font-semibold text-slate-600">{s.fabric}</td>
-                          <td className="p-4">
-                            {s.sizeBreakdown && s.sizeBreakdown.length > 0 ? (
-                              <div className="flex flex-wrap gap-1">
-                                {s.sizeBreakdown.map((sz) => (
-                                  <span
-                                    key={sz.size}
-                                    className="text-[10px] font-mono font-bold bg-slate-100 text-slate-700 border border-slate-200 px-1.5 py-0.5 rounded"
-                                  >
-                                    {sz.size}: {sz.qty}
-                                  </span>
-                                ))}
+                    filteredDoneStylesMetrics.map(
+                      ({ style: s, doneQty, orderQty, lastPlanDate, sizeMetrics }) => {
+                        const effectiveQty = Math.max(doneQty, orderQty);
+                        const totalVal = Number(s.price || 0) * effectiveQty;
+                        const compDate =
+                          (s.completedAt ? s.completedAt.split('T')[0] : '') ||
+                          lastPlanDate ||
+                          todayStr;
+                        return (
+                          <tr key={s.id} className="hover:bg-emerald-50/40">
+                            <th scope="row" className="p-4 font-black text-persian-800 bg-white">
+                              {s.code || '—'}
+                            </th>
+                            <td className="p-4">
+                              <span className="bg-slate-200 px-2.5 py-1 rounded text-[10px] font-bold uppercase">
+                                {s.company}
+                              </span>
+                            </td>
+                            <td className="p-4 font-extrabold text-slate-800">{s.name}</td>
+                            <td className="p-4 font-semibold text-slate-600">{s.fabric}</td>
+                            <td className="p-4">
+                              {sizeMetrics.length > 0 ? (
+                                <div className="flex flex-wrap gap-1">
+                                  {sizeMetrics.map((sm) => (
+                                    <span
+                                      key={sm.size}
+                                      title={`Size ${sm.size} — Order: ${sm.orderQty} | Done: ${sm.doneQty} (System: ${sm.systemDoneQty} + Admin: ${sm.manualDoneQty})`}
+                                      className="text-[10px] font-mono font-bold bg-emerald-50 text-emerald-900 border border-emerald-200 px-1.5 py-0.5 rounded"
+                                    >
+                                      {sm.size}:{' '}
+                                      {sm.doneQty > 0 ? `${sm.doneQty}/${sm.orderQty}` : sm.orderQty}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : (
+                                <span className="text-xs text-slate-400">Standard</span>
+                              )}
+                            </td>
+                            <td className="p-4">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono font-black text-emerald-700">
+                                  {effectiveQty.toLocaleString()} / {orderQty.toLocaleString()} Pcs
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                  DONE
+                                </span>
                               </div>
-                            ) : (
-                              <span className="text-xs text-slate-400">Standard</span>
-                            )}
-                          </td>
-                          <td className="p-4">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-black text-emerald-700">
-                                {effectiveQty.toLocaleString()} / {orderQty.toLocaleString()} Pcs
-                              </span>
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                                DONE
-                              </span>
-                            </div>
-                          </td>
-                          <td className="p-4 font-mono">
-                            <div className="font-bold text-slate-700 text-xs">
-                              {s.currency} {Number(s.price || 0).toFixed(2)} / Pc
-                            </div>
-                            <div className="font-black text-emerald-700 text-xs">
-                              Total: {s.currency}{' '}
-                              {totalVal.toLocaleString(undefined, {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </div>
-                          </td>
-                          <td className="p-4 font-mono text-xs font-bold text-slate-600">
-                            {compDate}
-                          </td>
-                          <td className="p-4 text-center space-x-2">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenStrikeOff(s.id)}
-                              className="text-persian-600 hover:text-persian-800 font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Printer className="w-3.5 h-3.5" /> Strike-Off
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleToggleStyleCompleted(s, false)}
-                              className="bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 px-2.5 py-1 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" /> Reopen
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })
+                            </td>
+                            <td className="p-4 font-mono">
+                              <div className="font-bold text-slate-700 text-xs">
+                                {s.currency} {Number(s.price || 0).toFixed(2)} / Pc
+                              </div>
+                              <div className="font-black text-emerald-700 text-xs">
+                                Total: {s.currency}{' '}
+                                {totalVal.toLocaleString(undefined, {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </div>
+                            </td>
+                            <td className="p-4 font-mono text-xs font-bold text-slate-600">
+                              {compDate}
+                            </td>
+                            <td className="p-4 text-center space-x-2">
+                              {isSuperAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => openSizeDoneModal(s)}
+                                  className="bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                                  title="View or adjust per-size Done Qty (Super Admin)"
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5 text-amber-700" /> Size
+                                  Done
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenStrikeOff(s.id)}
+                                className="text-persian-600 hover:text-persian-800 font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Printer className="w-3.5 h-3.5" /> Strike-Off
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleStyleCompleted(s, false)}
+                                className="bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 px-2.5 py-1 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" /> Reopen
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      }
+                    )
                   )}
                 </tbody>
               </table>
@@ -7047,11 +7471,25 @@ export function ProductionManagement({
                         {modalSize || '-- Add Sizes in Style CRUD --'}
                       </option>
                     ) : (
-                      editingBlockStyleSizes.map((sz) => (
-                        <option key={sz.size} value={sz.size}>
-                          {sz.size} ({sz.qty.toLocaleString()} Pcs)
-                        </option>
-                      ))
+                      editingBlockStyleSizes.map((sz) => {
+                        const sMetric = editingBlockStyle
+                          ? styleMetricsById.get(editingBlockStyle.id)
+                          : undefined;
+                        const sm = sMetric?.sizeMetrics.find(
+                          (item) => item.size.toUpperCase() === sz.size.toUpperCase()
+                        );
+                        const labelText =
+                          sm && sm.doneQty > 0
+                            ? sm.isSizeDone
+                              ? `${sz.size} (${sm.doneQty}/${sz.qty} Pcs • ✓ DONE)`
+                              : `${sz.size} (Rem: ${sm.remainingQty.toLocaleString()} / ${sz.qty.toLocaleString()} Pcs)`
+                            : `${sz.size} ({sz.qty.toLocaleString()} Pcs)`;
+                        return (
+                          <option key={sz.size} value={sz.size}>
+                            {labelText}
+                          </option>
+                        );
+                      })
                     )}
                   </select>
                 </div>
@@ -7219,6 +7657,345 @@ export function ProductionManagement({
             </div>
           </form>
         )}
+      </dialog>
+
+      {/* =====================================================================
+          NATIVE <dialog> MODAL: SUPER ADMIN PER-SIZE DONE QTY UPDATE
+          ===================================================================== */}
+      <dialog
+        ref={sizeDoneDialogRef}
+        aria-labelledby={`${uid}-size-done-modal-title`}
+        {...({ closedby: 'any' } as Record<string, unknown>)}
+        onClose={() => {
+          if (sizeDoneDialogRef.current) sizeDoneDialogRef.current.returnValue = '';
+          setSizeDoneTargetStyleId(null);
+          setSizeDoneDraftMap({});
+          setSizeDoneNote('');
+          setSizeDoneModalError(null);
+        }}
+        className="m-auto rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl p-0 overflow-hidden bg-white text-slate-900"
+      >
+        {isSuperAdmin &&
+          sizeDoneTargetMetric &&
+          (() => {
+            const targetStyle = sizeDoneTargetMetric.style;
+            const liveRows = sizeDoneTargetMetric.sizeMetrics.map((sm) => {
+              const maxManual = Math.max(0, sm.orderQty - sm.systemDoneQty);
+              const rawDraftStr = sizeDoneDraftMap[sm.size] ?? String(sm.manualDoneQty);
+              const parsedManual = Math.max(
+                0,
+                Math.min(maxManual, Math.round(Number(rawDraftStr) || 0))
+              );
+              const liveDone = sm.systemDoneQty + parsedManual;
+              const liveRem = Math.max(0, sm.orderQty - liveDone);
+              return {
+                ...sm,
+                maxManual,
+                rawDraftStr,
+                parsedManual,
+                liveDone,
+                liveRem,
+                liveIsDone: sm.orderQty > 0 && liveDone >= sm.orderQty,
+              };
+            });
+
+            const liveManualTotal = liveRows.reduce((sum, r) => sum + r.parsedManual, 0);
+            const liveStyleDone = sizeDoneTargetMetric.systemDoneQty + liveManualTotal;
+            const liveStyleRem = Math.max(0, sizeDoneTargetMetric.orderQty - liveStyleDone);
+            const liveStyleWillComplete =
+              sizeDoneTargetMetric.orderQty > 0 &&
+              liveStyleDone >= sizeDoneTargetMetric.orderQty;
+
+            return (
+              <form
+                aria-labelledby={`${uid}-size-done-modal-title`}
+                onSubmit={handleSizeDoneModalSubmit}
+              >
+                <div className="bg-persian-900 text-white p-4 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h1
+                      id={`${uid}-size-done-modal-title`}
+                      className="font-extrabold text-sm flex items-center gap-2"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>Update Per-Size Done Qty (Super Admin)</span>
+                    </h1>
+                    <p className="text-[11px] text-blue-200 mt-0.5 truncate">
+                      {targetStyle.code ? `${targetStyle.code} — ` : ''}
+                      {targetStyle.name} • {targetStyle.company}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={closeSizeDoneModal}
+                    aria-label="Close per-size done quantity modal"
+                    className="w-7 h-7 rounded-lg bg-persian-800/80 text-blue-200 hover:text-white flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 sm:p-5 space-y-4 max-h-[82dvh] overflow-y-auto">
+                  {/* Live Style Totals Summary Strip */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                    <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-2.5">
+                      <span className="text-[9px] font-extrabold uppercase text-slate-500 block">
+                        Style Order Qty
+                      </span>
+                      <span className="font-black text-persian-900 text-sm font-mono">
+                        {sizeDoneTargetMetric.orderQty.toLocaleString()} Pcs
+                      </span>
+                    </div>
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                      <span className="text-[9px] font-extrabold uppercase text-slate-500 block">
+                        System Blocks Done
+                      </span>
+                      <span className="font-black text-slate-800 text-sm font-mono">
+                        {sizeDoneTargetMetric.systemDoneQty.toLocaleString()} Pcs
+                      </span>
+                    </div>
+                    <div className="bg-amber-50/80 border border-amber-200 rounded-xl p-2.5">
+                      <span className="text-[9px] font-extrabold uppercase text-amber-800 block">
+                        Admin Added Done
+                      </span>
+                      <span className="font-black text-amber-700 text-sm font-mono">
+                        +{liveManualTotal.toLocaleString()} Pcs
+                      </span>
+                    </div>
+                    <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-2.5">
+                      <span className="text-[9px] font-extrabold uppercase text-emerald-800 block">
+                        Total Done / Rem
+                      </span>
+                      <span className="font-black text-emerald-700 text-sm font-mono">
+                        {liveStyleDone.toLocaleString()}{' '}
+                        <span className="text-[11px] text-indigo-700">
+                          (Rem {liveStyleRem.toLocaleString()})
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+
+                  {liveStyleWillComplete && (
+                    <div className="rounded-xl bg-emerald-50 border border-emerald-300 px-3.5 py-2 text-xs font-bold text-emerald-900 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>
+                        Total Done Qty reaches 100% of Order Qty — saving will mark this Style as
+                        Completed (Done Styles)!
+                      </span>
+                    </div>
+                  )}
+
+                  {sizeDoneModalError && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="rounded-xl bg-rose-50 border border-rose-300 px-3.5 py-2.5 text-xs font-bold text-rose-800 flex items-center gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>{sizeDoneModalError}</span>
+                    </div>
+                  )}
+
+                  {liveRows.length === 0 ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-center space-y-2">
+                      <p className="text-xs font-bold text-amber-900">
+                        Me Style ekata thama Size Breakdown add karala na.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          closeSizeDoneModal();
+                          handleEditStyle(targetStyle);
+                          setSubTab('styleCrud');
+                        }}
+                        className="px-4 py-2 rounded-xl bg-persian-800 hover:bg-persian-700 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Go to Style CRUD to Add Sizes
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-slate-600">
+                          Enter unrecorded Done Qty per size, or type the new Total Done Qty for any
+                          size:
+                        </p>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleMarkAllSizesFullDone}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Check className="w-3 h-3 text-emerald-700" /> All Sizes 100% Done
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleResetAllSizeManualDone}
+                            className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" /> Reset Admin Qty
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        {liveRows.map((row, idx) => {
+                          const manualId = `${uid}-sz-manual-${idx}`;
+                          const totalId = `${uid}-sz-total-${idx}`;
+                          return (
+                            <div
+                              key={row.size}
+                              className={`rounded-xl border p-3 transition-colors ${
+                                row.liveIsDone
+                                  ? 'bg-emerald-50/40 border-emerald-300'
+                                  : 'bg-slate-50/70 border-slate-200'
+                              }`}
+                            >
+                              <div className="grid grid-cols-2 sm:grid-cols-12 gap-2.5 items-end">
+                                <div className="col-span-2 sm:col-span-3">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="px-2 py-0.5 rounded-md bg-persian-900 text-white font-mono font-black text-xs">
+                                      {row.size}
+                                    </span>
+                                    {row.liveIsDone && (
+                                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[9px] font-extrabold">
+                                        ✓ DONE
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10.5px] font-semibold text-slate-600 mt-1 font-mono">
+                                    Order: <strong>{row.orderQty.toLocaleString()}</strong> • Sys:{' '}
+                                    <strong className="text-emerald-700">
+                                      {row.systemDoneQty.toLocaleString()}
+                                    </strong>
+                                  </div>
+                                </div>
+
+                                <div className="col-span-1 sm:col-span-3">
+                                  <label
+                                    htmlFor={manualId}
+                                    className="block text-[10px] font-bold text-amber-900 mb-1"
+                                  >
+                                    Unrecorded Done (+)
+                                  </label>
+                                  <input
+                                    id={manualId}
+                                    name={`manualDone_${row.size}`}
+                                    type="number"
+                                    min={0}
+                                    max={row.maxManual}
+                                    autoFocus={idx === 0}
+                                    value={row.rawDraftStr}
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    onChange={(e) =>
+                                      handleSizeManualDraftInput(row.size, e.target.value)
+                                    }
+                                    onBlur={() => handleSizeManualDraftBlur(row)}
+                                    className="w-full rounded-lg bg-white border border-amber-300 focus:border-amber-600 p-2 text-xs font-extrabold font-mono text-amber-900 outline-none"
+                                  />
+                                </div>
+
+                                <div className="col-span-1 sm:col-span-3">
+                                  <label
+                                    htmlFor={totalId}
+                                    className="block text-[10px] font-bold text-emerald-900 mb-1"
+                                  >
+                                    Total Size Done Qty
+                                  </label>
+                                  <input
+                                    id={totalId}
+                                    name={`totalDone_${row.size}`}
+                                    type="number"
+                                    min={row.systemDoneQty}
+                                    max={row.orderQty}
+                                    value={row.liveDone}
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    onChange={(e) => handleSizeTotalDoneInput(row, e.target.value)}
+                                    onBlur={(e) => handleSizeTotalDoneBlur(row, e.target.value)}
+                                    className="w-full rounded-lg bg-white border border-emerald-300 focus:border-emerald-600 p-2 text-xs font-extrabold font-mono text-emerald-800 outline-none"
+                                  />
+                                </div>
+
+                                <div className="col-span-2 sm:col-span-3 flex items-center justify-between sm:justify-end gap-2">
+                                  <div className="text-left sm:text-right font-mono">
+                                    <span className="block text-[9px] font-bold uppercase text-slate-400">
+                                      Remaining
+                                    </span>
+                                    <span
+                                      className={`text-xs font-black ${
+                                        row.liveRem === 0 ? 'text-emerald-700' : 'text-indigo-700'
+                                      }`}
+                                    >
+                                      {row.liveRem.toLocaleString()} Pcs
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSizeDoneModalError(null);
+                                      setSizeDoneDraftMap((prev) => ({
+                                        ...prev,
+                                        [row.size]: String(row.maxManual),
+                                      }));
+                                    }}
+                                    disabled={row.liveRem === 0}
+                                    className="px-2.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-200 disabled:text-slate-400 text-white text-[10px] font-extrabold shrink-0 cursor-pointer disabled:cursor-default"
+                                    title={`Mark Size ${row.size} as 100% Done (${row.orderQty} Pcs)`}
+                                  >
+                                    Full Done
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor={`${uid}-size-done-note`}
+                          className="block text-[10px] font-bold text-slate-600 mb-1"
+                        >
+                          Audit Note / Reason (Optional)
+                        </label>
+                        <input
+                          id={`${uid}-size-done-note`}
+                          name="sizeDoneNote"
+                          type="text"
+                          maxLength={200}
+                          value={sizeDoneNote}
+                          onChange={(e) => setSizeDoneNote(e.target.value)}
+                          placeholder="e.g., Sizes completed on floor prior to system entry"
+                          className="w-full rounded-lg bg-slate-50 border border-slate-300 focus:border-persian-500 p-2 text-xs font-semibold outline-none"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
+                    <button
+                      type="button"
+                      onClick={closeSizeDoneModal}
+                      disabled={isSubmitting}
+                      className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    {liveRows.length > 0 && (
+                      <button
+                        type="submit"
+                        disabled={isSubmitting}
+                        className="px-6 py-2.5 rounded-xl bg-persian-900 hover:bg-persian-800 disabled:opacity-50 text-white font-extrabold text-xs shadow-md inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                        <span>{isSubmitting ? 'Saving...' : 'Save Per-Size Done Qty'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </form>
+            );
+          })()}
       </dialog>
     </div>
   );

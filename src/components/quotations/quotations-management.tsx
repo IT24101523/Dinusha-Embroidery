@@ -447,6 +447,10 @@ export function QuotationsManagement({
           : st.currency === 'GBP'
           ? 385
           : 1;
+      const manualDone = (st.sizeBreakdown || []).reduce(
+        (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
+        0
+      );
       map.set(st.code, {
         code: st.code,
         name: st.name,
@@ -455,7 +459,7 @@ export function QuotationsManagement({
         unitPriceLkr: Math.round((Number(st.price) || 0) * fx * 100) / 100,
         currency: st.currency || 'LKR',
         rawPrice: Number(st.price) || 0,
-        producedQty: 0,
+        producedQty: manualDone,
         qcCheckedQty: 0,
         qcDefectQty: 0,
       });

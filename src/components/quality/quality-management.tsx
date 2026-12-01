@@ -660,6 +660,15 @@ export function QualityManagement({
 
     // Track Production done qty per style so styles completed in Production are also treated as Done
     const prodDoneByStyleId = new Map<string, number>();
+    for (const s of styles) {
+      const manualDone = (s.sizeBreakdown || []).reduce(
+        (sum, sz) => sum + Math.max(0, Math.round(Number(sz.manualDoneQty || 0))),
+        0
+      );
+      if (manualDone > 0) {
+        prodDoneByStyleId.set(s.id, manualDone);
+      }
+    }
     for (const p of productionBundle.plans || []) {
       const matched =
         (p.styleId && map.get(p.styleId)) ||

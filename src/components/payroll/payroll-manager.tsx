@@ -1311,6 +1311,8 @@ export function PayrollManager({
                 initialBundle={productionBundle}
                 onBundleChange={setProductionBundle}
                 externalSubTab={productionSubTab}
+                userRole={sessionInfo?.role || null}
+                userLabel={sessionInfo?.userLabel || sessionInfo?.email || null}
               />
             </div>
           )}

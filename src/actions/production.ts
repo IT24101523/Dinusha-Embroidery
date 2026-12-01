@@ -2,6 +2,8 @@
 
 import { supabaseAdmin, formatSupabaseError } from '@/lib/supabase/admin';
 import { revalidatePath } from 'next/cache';
+import { checkErpSessionAction } from '@/actions/auth';
+import { recordAuditLog } from '@/lib/audit';
 
 export interface ClientCompanyEntity {
   id: string;
@@ -50,6 +52,7 @@ export interface StylePartItem {
 export interface StyleSizeItem {
   size: string;
   qty: number;
+  manualDoneQty?: number;
 }
 
 export interface StyleMasterEntity {
@@ -176,10 +179,17 @@ function mapStyle(
   let sizeBreakdown: StyleSizeItem[] = [];
   if (Array.isArray(row.size_breakdown)) {
     sizeBreakdown = row.size_breakdown
-      .map((sz: Record<string, unknown>) => ({
-        size: String(sz.size || '').trim(),
-        qty: Math.max(0, Math.round(Number(sz.qty || 0))),
-      }))
+      .map((sz: Record<string, unknown>) => {
+        const manualDone = Math.max(
+          0,
+          Math.round(Number(sz.manualDoneQty ?? sz.manual_done_qty ?? 0))
+        );
+        return {
+          size: String(sz.size || '').trim(),
+          qty: Math.max(0, Math.round(Number(sz.qty || 0))),
+          ...(manualDone > 0 ? { manualDoneQty: manualDone } : {}),
+        };
+      })
       .filter((sz) => sz.size && sz.qty > 0);
   }
 
@@ -695,11 +705,43 @@ export async function saveStyleAction(
     if (!Number.isFinite(qty) || qty < 1 || qty > 1000000) {
       return { success: false, error: 'Total Order Qty must be between 1 and 1,000,000.' };
     }
+    const existingManualBySize = new Map<string, number>();
+    if (id) {
+      const { data: existingStyleRow } = await supabaseAdmin
+        .from('styles')
+        .select('size_breakdown')
+        .eq('id', id)
+        .maybeSingle();
+      if (existingStyleRow && Array.isArray(existingStyleRow.size_breakdown)) {
+        for (const rawSz of existingStyleRow.size_breakdown as Array<Record<string, unknown>>) {
+          const sKey = String(rawSz.size || '').trim().toUpperCase();
+          const mVal = Math.max(
+            0,
+            Math.round(Number(rawSz.manualDoneQty ?? rawSz.manual_done_qty ?? 0))
+          );
+          if (sKey && mVal > 0) {
+            existingManualBySize.set(sKey, mVal);
+          }
+        }
+      }
+    }
+
     const cleanedSizes: StyleSizeItem[] = (payload.sizeBreakdown || [])
-      .map((sz) => ({
-        size: String(sz.size || '').trim(),
-        qty: Math.max(0, Math.round(Number(sz.qty || 0))),
-      }))
+      .map((sz) => {
+        const sizeLabel = String(sz.size || '').trim();
+        const sizeQty = Math.max(0, Math.round(Number(sz.qty || 0)));
+        const fallbackManual = existingManualBySize.get(sizeLabel.toUpperCase()) ?? 0;
+        const rawManual =
+          sz.manualDoneQty !== undefined && sz.manualDoneQty !== null
+            ? Math.max(0, Math.round(Number(sz.manualDoneQty || 0)))
+            : fallbackManual;
+        const clampedManual = Math.min(sizeQty, rawManual);
+        return {
+          size: sizeLabel,
+          qty: sizeQty,
+          ...(clampedManual > 0 ? { manualDoneQty: clampedManual } : {}),
+        };
+      })
       .filter((sz) => sz.size && sz.qty > 0);
 
     if (cleanedSizes.length === 0) {
@@ -788,6 +830,197 @@ export async function toggleStyleCompletedAction(
     return {
       success: false,
       error: err instanceof Error ? err.message : 'Failed to update style completion status',
+    };
+  }
+}
+
+export async function updateStyleSizeDoneQtyAction(input: {
+  styleId: string;
+  sizeUpdates: Array<{ size: string; manualDoneQty: number }>;
+  note?: string;
+}): Promise<{ success: boolean; style?: StyleMasterEntity; error?: string }> {
+  try {
+    const session = await checkErpSessionAction();
+    if (!session.authenticated || session.role !== 'SUPER_ADMIN') {
+      return {
+        success: false,
+        error: 'Only Super Admin can update per-size unrecorded Done Quantities.',
+      };
+    }
+
+    const styleId = String(input.styleId || '').trim();
+    if (!styleId) {
+      return { success: false, error: 'Style ID is required.' };
+    }
+
+    const { data: styleRow, error: styleErr } = await supabaseAdmin
+      .from('styles')
+      .select('*')
+      .eq('id', styleId)
+      .single();
+
+    if (styleErr || !styleRow) {
+      throw new Error(styleErr ? formatSupabaseError(styleErr) : 'Style not found.');
+    }
+
+    const styleCodeStr = String(styleRow.style_code || '').trim();
+    const styleNameStr = String(styleRow.style_name || '').trim();
+
+    const { data: allPlans } = await supabaseAdmin
+      .from('production_assignments')
+      .select('style_id, style_code, style_name, garment_size, actual_qty');
+
+    const systemDoneBySize = new Map<string, number>();
+    let totalSystemDone = 0;
+
+    for (const r of (allPlans || []) as Array<Record<string, unknown>>) {
+      const rStyleId = r.style_id ? String(r.style_id) : '';
+      const rStyleCode = String(r.style_code || '').trim().toLowerCase();
+      const rStyleName = String(r.style_name || '').trim().toLowerCase();
+
+      const matchesStyle =
+        rStyleId === styleId ||
+        (styleCodeStr && rStyleCode === styleCodeStr.toLowerCase()) ||
+        (styleNameStr && rStyleName === styleNameStr.toLowerCase());
+
+      if (!matchesStyle) continue;
+
+      const act = Math.max(0, Math.round(Number(r.actual_qty || 0)));
+      totalSystemDone += act;
+      const szKey = String(r.garment_size || '').trim().toUpperCase();
+      if (szKey) {
+        systemDoneBySize.set(szKey, (systemDoneBySize.get(szKey) || 0) + act);
+      }
+    }
+
+    const updatesMap = new Map<string, number>();
+    for (const u of input.sizeUpdates || []) {
+      const sKey = String(u.size || '').trim().toUpperCase();
+      if (!sKey) continue;
+      updatesMap.set(sKey, Math.max(0, Math.round(Number(u.manualDoneQty || 0))));
+    }
+
+    const rawSizes = Array.isArray(styleRow.size_breakdown)
+      ? (styleRow.size_breakdown as Array<Record<string, unknown>>)
+      : [];
+
+    if (rawSizes.length === 0) {
+      return {
+        success: false,
+        error: 'This style has no registered sizes yet. Please add sizes in Style CRUD first.',
+      };
+    }
+
+    const auditChanges: Array<{
+      size: string;
+      orderQty: number;
+      systemDone: number;
+      prevManualDone: number;
+      newManualDone: number;
+      newTotalSizeDone: number;
+    }> = [];
+
+    const nextSizeBreakdown: StyleSizeItem[] = rawSizes
+      .map((sz) => {
+        const sizeLabel = String(sz.size || '').trim();
+        const sizeQty = Math.max(0, Math.round(Number(sz.qty || 0)));
+        const sKey = sizeLabel.toUpperCase();
+        const prevManual = Math.max(
+          0,
+          Math.round(Number(sz.manualDoneQty ?? sz.manual_done_qty ?? 0))
+        );
+        const sysDone = systemDoneBySize.get(sKey) || 0;
+        const maxManualAllowed = Math.max(0, sizeQty - sysDone);
+        const requestedManual = updatesMap.has(sKey) ? updatesMap.get(sKey)! : prevManual;
+        const nextManual = Math.max(0, Math.min(maxManualAllowed, requestedManual));
+
+        if (prevManual !== nextManual) {
+          auditChanges.push({
+            size: sizeLabel,
+            orderQty: sizeQty,
+            systemDone: sysDone,
+            prevManualDone: prevManual,
+            newManualDone: nextManual,
+            newTotalSizeDone: sysDone + nextManual,
+          });
+        }
+
+        return {
+          size: sizeLabel,
+          qty: sizeQty,
+          ...(nextManual > 0 ? { manualDoneQty: nextManual } : {}),
+        };
+      })
+      .filter((sz) => sz.size && sz.qty > 0);
+
+    const totalManualDone = nextSizeBreakdown.reduce(
+      (sum, sz) => sum + Math.max(0, Number(sz.manualDoneQty || 0)),
+      0
+    );
+    const totalDone = totalSystemDone + totalManualDone;
+    const orderQty = Math.max(0, Math.round(Number(styleRow.order_qty || 0)));
+    const nowIso = new Date().toISOString();
+
+    let nextIsCompleted = styleRow.is_completed === true;
+    let nextCompletedAt: string | null = styleRow.completed_at
+      ? String(styleRow.completed_at)
+      : null;
+
+    if (orderQty > 0 && totalDone >= orderQty) {
+      nextIsCompleted = true;
+      nextCompletedAt = nextCompletedAt || nowIso;
+    } else if (orderQty > 0 && totalDone < orderQty && nextIsCompleted) {
+      nextIsCompleted = false;
+      nextCompletedAt = null;
+    }
+
+    const { data: updatedRow, error: updateErr } = await supabaseAdmin
+      .from('styles')
+      .update({
+        size_breakdown: nextSizeBreakdown,
+        is_completed: nextIsCompleted,
+        completed_at: nextCompletedAt,
+        updated_at: nowIso,
+      })
+      .eq('id', styleId)
+      .select('*')
+      .single();
+
+    if (updateErr || !updatedRow) {
+      throw new Error(
+        updateErr ? formatSupabaseError(updateErr) : 'Failed to update style size done quantities.'
+      );
+    }
+
+    await recordAuditLog({
+      actor: {
+        userId: session.userId,
+        email: session.email,
+        name: session.userLabel || session.email || 'Super Admin',
+        role: session.role,
+      },
+      module: 'PRODUCTION',
+      action: 'ADMIN_SIZE_DONE_QTY_UPDATE',
+      summary: `Updated per-size unrecorded Done Qty for style ${styleCodeStr || styleNameStr} (Total Done: ${totalDone}/${orderQty} Pcs)`,
+      metadata: {
+        styleId,
+        styleCode: styleCodeStr,
+        styleName: styleNameStr,
+        orderQty,
+        totalSystemDone,
+        totalManualDone,
+        totalDone,
+        note: (input.note || '').trim(),
+        changes: auditChanges,
+      },
+    });
+
+    revalidatePath('/');
+    return { success: true, style: mapStyle(updatedRow) };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed to update per-size Done Quantities',
     };
   }
 }
@@ -966,7 +1199,7 @@ export async function saveProductionBlockAction(
       const [{ data: styleRow }, { data: stylePlans }] = await Promise.all([
         supabaseAdmin
           .from('styles')
-          .select('id, order_qty, is_completed, completed_at')
+          .select('id, order_qty, size_breakdown, is_completed, completed_at')
           .eq('id', payload.styleId)
           .maybeSingle(),
         supabaseAdmin
@@ -976,10 +1209,18 @@ export async function saveProductionBlockAction(
       ]);
 
       if (styleRow) {
-        const totalDone = (stylePlans || []).reduce(
+        const systemDone = (stylePlans || []).reduce(
           (sum, r: Record<string, unknown>) => sum + Math.max(0, Number(r.actual_qty || 0)),
           0
         );
+        const manualDone = Array.isArray(styleRow.size_breakdown)
+          ? (styleRow.size_breakdown as Array<Record<string, unknown>>).reduce(
+              (sum, sz) =>
+                sum + Math.max(0, Math.round(Number(sz.manualDoneQty ?? sz.manual_done_qty ?? 0))),
+              0
+            )
+          : 0;
+        const totalDone = systemDone + manualDone;
         const orderQty = Math.max(1, Number(styleRow.order_qty || 1));
         if (totalDone >= orderQty && !styleRow.is_completed) {
           const nowIso = new Date().toISOString();
