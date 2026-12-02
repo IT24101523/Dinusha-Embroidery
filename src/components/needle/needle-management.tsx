@@ -98,53 +98,12 @@ function readLocalNeedleDeletedIds(): NeedleDeletedIdsStore {
   }
 }
 
-const SERIAL_SERIES_DEFINITIONS: Array<{
-  key: string;
-  label: string;
-  defaultCurrent: number;
-}> = [
-  { key: '75/11', label: '75/11', defaultCurrent: 106 },
-  { key: '90/14_chenille', label: '90/14 Chenille', defaultCurrent: 60 },
-  { key: '60/8', label: '60/8', defaultCurrent: 4 },
-  { key: '90/14', label: '90/14', defaultCurrent: 1 },
-  { key: '65/9', label: '65/9', defaultCurrent: 235 },
-];
+const UNIFIED_SERIAL_KEY = 'blunt_missing';
+const DEFAULT_UNIFIED_SERIAL = 38;
 
-const DEFAULT_SERIAL_COUNTERS: Record<string, number> = {
-  '75/11': 106,
-  '90/14_chenille': 60,
-  '60/8': 4,
-  '90/14': 1,
-  '65/9': 235,
-};
-
-function getNeedleSerialSeries(
-  size: string,
-  point = '',
-  system = '',
-  ref = ''
-): { key: string; label: string } {
-  const hay = `${size || ''} ${point || ''} ${system || ''} ${ref || ''}`.toLowerCase();
-  if (hay.includes('90/14') && (hay.includes('chenil') || hay.includes('ce*'))) {
-    return { key: '90/14_chenille', label: '90/14 Chenille' };
-  }
-  if (hay.includes('90/14')) {
-    return { key: '90/14', label: '90/14' };
-  }
-  if (hay.includes('75/11')) {
-    return { key: '75/11', label: '75/11' };
-  }
-  if (hay.includes('60/8') || hay.includes('60/08')) {
-    return { key: '60/8', label: '60/8' };
-  }
-  if (hay.includes('65/9') || hay.includes('65/09')) {
-    return { key: '65/9', label: '65/9' };
-  }
-  const cleanSize = (size || '').trim();
-  return {
-    key: cleanSize.toLowerCase() || 'other',
-    label: cleanSize || 'Other',
-  };
+function getUnifiedSerialFromMap(counters?: Record<string, number> | null): number {
+  const raw = counters ? Number(counters[UNIFIED_SERIAL_KEY]) : NaN;
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : DEFAULT_UNIFIED_SERIAL;
 }
 
 function formatClnNeedleLabel(n: Pick<NeedleTypeItem, 'system' | 'size' | 'point'>): string {
@@ -391,19 +350,19 @@ export function NeedleManagement({
   });
 
   const [serialCounters, setSerialCounters] = useState<Record<string, number>>(() => {
-    if (typeof window === 'undefined') return { ...DEFAULT_SERIAL_COUNTERS };
+    if (typeof window === 'undefined') return { [UNIFIED_SERIAL_KEY]: DEFAULT_UNIFIED_SERIAL };
     try {
       const saved = localStorage.getItem(STORAGE_SERIAL_COUNTERS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as Record<string, number>;
-        if (parsed && typeof parsed === 'object') {
-          return { ...DEFAULT_SERIAL_COUNTERS, ...parsed };
+        if (parsed && typeof parsed === 'object' && parsed[UNIFIED_SERIAL_KEY] !== undefined) {
+          return { [UNIFIED_SERIAL_KEY]: getUnifiedSerialFromMap(parsed) };
         }
       }
     } catch {
       // Ignore storage errors
     }
-    return { ...DEFAULT_SERIAL_COUNTERS };
+    return { [UNIFIED_SERIAL_KEY]: DEFAULT_UNIFIED_SERIAL };
   });
   const [editingSerialKey, setEditingSerialKey] = useState<string | null>(null);
   const [editingSerialValue, setEditingSerialValue] = useState<string>('');
@@ -473,7 +432,7 @@ export function NeedleManagement({
   const [brokenNeedleId, setBrokenNeedleId] = useState<number>(0);
   const [brokenTime, setBrokenTime] = useState(() => getCurrentTimeHHMM());
 
-  // Record Blunt form (dedicated tab — WITH per-size serial numbering)
+  // Record Blunt form (dedicated tab — unified running serial across all needle types)
   const [bluntDate, setBluntDate] = useState(todayStr);
   const [bluntStyle, setBluntStyle] = useState('');
   const [bluntEpf, setBluntEpf] = useState('');
@@ -619,18 +578,22 @@ export function NeedleManagement({
           });
           return Array.from(map.values()).sort((a, b) => b.id - a.id);
         });
-        if (cSerials && typeof cSerials === 'object' && Object.keys(cSerials).length > 0) {
-          setSerialCounters((prev) => {
-            const next = { ...DEFAULT_SERIAL_COUNTERS, ...prev };
-            for (const [k, v] of Object.entries(cSerials)) {
-              const num = Number(v);
-              if (Number.isFinite(num) && num >= 1) {
-                next[k] = Math.max(next[k] || 1, num);
-              }
-            }
-            return next;
-          });
-        }
+        const maxLoggedSerial = Math.max(
+          0,
+          ...cLogs
+            .filter((l) => l.actionType === 'BLUNT' || l.actionType === 'MISSING')
+            .map((l) => Number(l.serialNo) || 0),
+          ...cCln.map((d) => Number(d.serialNo) || 0)
+        );
+        const cloudUnifiedVal =
+          cSerials &&
+          typeof cSerials === 'object' &&
+          cSerials[UNIFIED_SERIAL_KEY] !== undefined &&
+          Number.isFinite(Number(cSerials[UNIFIED_SERIAL_KEY])) &&
+          Number(cSerials[UNIFIED_SERIAL_KEY]) >= 1
+            ? Math.floor(Number(cSerials[UNIFIED_SERIAL_KEY]))
+            : Math.max(DEFAULT_UNIFIED_SERIAL, maxLoggedSerial + 1);
+        setSerialCounters({ [UNIFIED_SERIAL_KEY]: cloudUnifiedVal });
         setNeedleCloudSynced(true);
       })
       .catch(() => {});
@@ -742,28 +705,25 @@ export function NeedleManagement({
     [needleTypes, brokenNeedleId]
   );
 
+  const unifiedRunningSerial = useMemo(
+    () => getUnifiedSerialFromMap(serialCounters),
+    [serialCounters]
+  );
+
+  const lastLoggedUnifiedSerial = useMemo(() => {
+    const nums = [
+      ...recordLogs
+        .filter((r) => r.actionType === 'BLUNT' || r.actionType === 'MISSING')
+        .map((r) => Number(r.serialNo) || 0),
+      ...savedClnDocs.map((d) => Number(d.serialNo) || 0),
+    ].filter((n) => n > 0);
+    return nums.length > 0 ? Math.max(...nums) : null;
+  }, [recordLogs, savedClnDocs]);
+
   const selectedBluntNeedle = useMemo(
     () => needleTypes.find((n) => n.id === bluntNeedleId) || null,
     [needleTypes, bluntNeedleId]
   );
-
-  const selectedBluntSeries = useMemo(
-    () =>
-      selectedBluntNeedle
-        ? getNeedleSerialSeries(
-            selectedBluntNeedle.size,
-            selectedBluntNeedle.point,
-            selectedBluntNeedle.system,
-            selectedBluntNeedle.ref
-          )
-        : null,
-    [selectedBluntNeedle]
-  );
-
-  const selectedBluntCurrentSerial = useMemo(() => {
-    if (!selectedBluntSeries) return null;
-    return serialCounters[selectedBluntSeries.key] ?? DEFAULT_SERIAL_COUNTERS[selectedBluntSeries.key] ?? 1;
-  }, [selectedBluntSeries, serialCounters]);
 
   const matchedClnNeedleType = useMemo(() => {
     if (!clnNeedleSpec) return null;
@@ -774,24 +734,6 @@ export function NeedleManagement({
       ) || null
     );
   }, [needleTypes, clnNeedleSpec]);
-
-  const selectedClnSeries = useMemo(() => {
-    if (!clnNeedleSpec) return null;
-    if (matchedClnNeedleType) {
-      return getNeedleSerialSeries(
-        matchedClnNeedleType.size,
-        matchedClnNeedleType.point,
-        matchedClnNeedleType.system,
-        matchedClnNeedleType.ref
-      );
-    }
-    return getNeedleSerialSeries(clnNeedleSpec);
-  }, [clnNeedleSpec, matchedClnNeedleType]);
-
-  const selectedClnCurrentSerial = useMemo(() => {
-    if (!selectedClnSeries) return null;
-    return serialCounters[selectedClnSeries.key] ?? DEFAULT_SERIAL_COUNTERS[selectedClnSeries.key] ?? 1;
-  }, [selectedClnSeries, serialCounters]);
 
   const startEditLowStockThreshold = (n: NeedleTypeItem) => {
     setEditingThresholdId(n.id);
@@ -1263,27 +1205,20 @@ export function NeedleManagement({
       return;
     }
 
-    const series = getNeedleSerialSeries(
-      reqNeedle.size,
-      reqNeedle.point,
-      reqNeedle.system,
-      reqNeedle.ref
-    );
-    const defaultSerial =
-      serialCounters[series.key] ?? DEFAULT_SERIAL_COUNTERS[series.key] ?? 1;
+    const defaultSerial = unifiedRunningSerial;
     const usedSerial =
       bluntSerialOverride.trim() !== ''
         ? Math.max(1, Math.floor(Number(bluntSerialOverride) || defaultSerial))
         : defaultSerial;
+    const nextSerialAfterSave = Math.max(defaultSerial, usedSerial) + 1;
 
     setNeedleTypes((prev) =>
       prev.map((n) => (n.id === reqNeedle.id ? { ...n, stock: Math.max(0, n.stock - 1) } : n))
     );
 
-    setSerialCounters((prev) => ({
-      ...prev,
-      [series.key]: Math.max(prev[series.key] ?? defaultSerial, usedSerial) + 1,
-    }));
+    setSerialCounters({
+      [UNIFIED_SERIAL_KEY]: Math.max(getUnifiedSerialFromMap(serialCounters), usedSerial) + 1,
+    });
 
     const newLog: NeedleRecordLog = {
       id: Date.now(),
@@ -1310,9 +1245,7 @@ export function NeedleManagement({
     setBluntSerialOverride('');
     setBluntTime(getCurrentTimeHHMM());
     showSuccess(
-      `Recorded BLUNT needle #${usedSerial} (${series.label}) — Next ${series.label} Serial No is #${
-        Math.max(defaultSerial, usedSerial) + 1
-      }. Deducted 1 Pc from stock.`
+      `Recorded BLUNT needle #${usedSerial} (${reqNeedle.system} ${reqNeedle.size}) — Next Blunt/Missing Running No is #${nextSerialAfterSave}. Deducted 1 Pc from stock.`
     );
     setRecordSheetActionFilter('ALL');
     setSubTab('recordSheet');
@@ -1616,20 +1549,15 @@ export function NeedleManagement({
     }
 
     let assignedSerial = existing?.serialNo;
-    if (!existing && selectedClnSeries) {
-      const defSerial =
-        serialCounters[selectedClnSeries.key] ??
-        DEFAULT_SERIAL_COUNTERS[selectedClnSeries.key] ??
-        1;
+    if (!existing) {
+      const defSerial = unifiedRunningSerial;
       assignedSerial =
         clnSerialOverride.trim() !== ''
           ? Math.max(1, Math.floor(Number(clnSerialOverride) || defSerial))
           : defSerial;
-      setSerialCounters((prev) => ({
-        ...prev,
-        [selectedClnSeries.key]:
-          Math.max(prev[selectedClnSeries.key] ?? defSerial, assignedSerial || defSerial) + 1,
-      }));
+      setSerialCounters({
+        [UNIFIED_SERIAL_KEY]: Math.max(getUnifiedSerialFromMap(serialCounters), assignedSerial) + 1,
+      });
     } else if (existing && clnSerialOverride.trim() !== '') {
       assignedSerial = Math.max(1, Math.floor(Number(clnSerialOverride) || existing.serialNo || 1));
     }
@@ -1682,7 +1610,7 @@ export function NeedleManagement({
         styleNo: clnStyle.trim(),
         epfNo: clnEpf,
         seamLocation: clnOperation,
-        size: matchedClnNeedleType ? matchedClnNeedleType.size : selectedClnSeries?.label || clnNeedleSpec,
+        size: matchedClnNeedleType ? matchedClnNeedleType.size : clnNeedleSpec,
         type: matchedClnNeedleType ? matchedClnNeedleType.system : clnNeedleSpec,
         time: clnBrokenTime || getCurrentTimeHHMM(),
         traced: 'N',
@@ -1756,93 +1684,94 @@ export function NeedleManagement({
     window.print();
   };
 
-  const renderSerialCounterBar = (activeKey?: string | null) => (
-    <div className="bg-white rounded-2xl border border-amber-200/90 shadow-xs p-3.5 print:hidden">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-        <div className="flex items-center gap-2">
-          <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black uppercase tracking-wider">
-            Blunt &amp; Missing Running Numbers
-          </span>
-          <span className="text-[11px] font-semibold text-slate-600">
-            Applies ONLY to <strong>Blunt</strong> &amp; <strong>Missing</strong> needles (Broken needles do NOT use serial numbering)
-          </span>
-        </div>
-      </div>
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-        {SERIAL_SERIES_DEFINITIONS.map((s) => {
-          const curVal = serialCounters[s.key] ?? s.defaultCurrent;
-          const isEditing = editingSerialKey === s.key;
-          const isHighlighted = activeKey === s.key;
-          return (
-            <div
-              key={s.key}
-              className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 transition ${
-                isHighlighted
-                  ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-300/60'
-                  : 'bg-slate-50/90 border-slate-200'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="text-[10px] font-extrabold uppercase text-slate-500 truncate">
-                  {s.label}
-                </div>
-                {isEditing ? (
-                  <div className="flex items-center gap-1 mt-1">
-                    <input
-                      type="number"
-                      min={1}
-                      max={999999}
-                      value={editingSerialValue}
-                      onChange={(e) => setEditingSerialValue(e.target.value)}
-                      className="w-16 px-1.5 py-0.5 bg-white border border-persian-500 rounded text-xs font-mono font-black text-slate-900 outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const parsed = Math.max(1, Math.floor(Number(editingSerialValue) || 1));
-                        setSerialCounters((prev) => ({ ...prev, [s.key]: parsed }));
-                        setEditingSerialKey(null);
-                        showSuccess(`Updated ${s.label} current running number to #${parsed}.`);
-                      }}
-                      className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
-                      title="Save serial number"
-                    >
-                      <Check className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingSerialKey(null)}
-                      className="p-1 rounded bg-slate-200 text-slate-700 hover:bg-slate-300 cursor-pointer"
-                      title="Cancel"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                ) : (
-                  <div className="text-base font-mono font-black text-persian-900">
-                    #{curVal}
-                  </div>
+  const renderSerialCounterBar = (activeMode?: 'BLUNT' | 'MISSING' | null) => {
+    const isEditing = editingSerialKey === UNIFIED_SERIAL_KEY;
+    return (
+      <div className="bg-white rounded-2xl border border-amber-200/90 shadow-xs p-3.5 print:hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black uppercase tracking-wider">
+              Blunt &amp; Missing Running Number
+            </span>
+            <span className="text-[11px] font-semibold text-slate-600">
+              One shared sequence for <strong>Blunt</strong> &amp; <strong>Missing</strong> across all needle types (Broken needles do NOT use serial numbering)
+            </span>
+          </div>
+
+          <div
+            className={`rounded-xl border px-3.5 py-2 flex items-center gap-3 transition ${
+              activeMode
+                ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-300/60'
+                : 'bg-slate-50/90 border-slate-200'
+            }`}
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-extrabold uppercase text-slate-500">
+                  Next Shared No. (All Types)
+                </span>
+                {lastLoggedUnifiedSerial !== null && (
+                  <span className="text-[10px] font-mono font-bold text-slate-500 bg-white border border-slate-200 px-1.5 py-0.2 rounded">
+                    Last: #{lastLoggedUnifiedSerial}
+                  </span>
                 )}
               </div>
-              {!isEditing && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingSerialKey(s.key);
-                    setEditingSerialValue(String(curVal));
-                  }}
-                  title={`Adjust ${s.label} running number`}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-persian-800 hover:bg-white border border-transparent hover:border-slate-200 transition cursor-pointer"
-                >
-                  <Pencil className="w-3 h-3" />
-                </button>
+              {isEditing ? (
+                <div className="flex items-center gap-1 mt-1">
+                  <input
+                    type="number"
+                    min={1}
+                    max={999999}
+                    value={editingSerialValue}
+                    onChange={(e) => setEditingSerialValue(e.target.value)}
+                    className="w-20 px-2 py-0.5 bg-white border border-persian-500 rounded text-xs font-mono font-black text-slate-900 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const parsed = Math.max(1, Math.floor(Number(editingSerialValue) || 1));
+                      setSerialCounters({ [UNIFIED_SERIAL_KEY]: parsed });
+                      setEditingSerialKey(null);
+                      showSuccess(`Updated shared Blunt & Missing running number to #${parsed}.`);
+                    }}
+                    className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                    title="Save serial number"
+                  >
+                    <Check className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingSerialKey(null)}
+                    className="p-1 rounded bg-slate-200 text-slate-700 hover:bg-slate-300 cursor-pointer"
+                    title="Cancel"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ) : (
+                <div className="text-lg font-mono font-black text-persian-900 leading-tight mt-0.5">
+                  #{unifiedRunningSerial}
+                </div>
               )}
             </div>
-          );
-        })}
+            {!isEditing && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingSerialKey(UNIFIED_SERIAL_KEY);
+                  setEditingSerialValue(String(unifiedRunningSerial));
+                }}
+                title="Adjust shared Blunt & Missing running number"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-persian-800 hover:bg-white border border-transparent hover:border-slate-200 transition cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="space-y-5">
@@ -2736,7 +2665,7 @@ export function NeedleManagement({
             <p className="font-bold">Instructions for Physical Needle Issue File:</p>
             <p>
               • <strong>Broken / Blunt Needles:</strong> Stick returned needle parts into the
-              right-hand box using clear transparent tape. (Blunt &amp; Missing carry per-size running serial numbers; Broken does not.)
+              right-hand box using clear transparent tape. (Blunt &amp; Missing share one unified running serial number across all needle types; Broken does not.)
             </p>
             <p>
               • <strong>Missing / Switch:</strong> The system stamps &ldquo;MISSING&rdquo; (with Serial #) or
@@ -2752,7 +2681,7 @@ export function NeedleManagement({
       {/* ================================================================= */}
       {subTab === 'cln' && (
         <div className="space-y-5">
-          {renderSerialCounterBar(selectedClnSeries?.key || null)}
+          {renderSerialCounterBar('MISSING')}
           {/* Saved CLN-01 Documents Archive List (Hidden on Print) */}
           <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden print:hidden">
             <div className="px-5 py-3.5 border-b border-slate-100 bg-slate-50/80 flex flex-wrap items-center justify-between gap-3">
@@ -3141,23 +3070,19 @@ export function NeedleManagement({
                     <div className="text-[9px] font-extrabold uppercase text-amber-900 print:text-black">
                       Needle No.
                     </div>
-                    {selectedClnSeries ? (
-                      <input
-                        type="number"
-                        min={1}
-                        value={
-                          clnSerialOverride !== ''
-                            ? clnSerialOverride
-                            : activeEditingClnDoc?.serialNo
-                            ? String(activeEditingClnDoc.serialNo)
-                            : String(selectedClnCurrentSerial ?? 1)
-                        }
-                        onChange={(e) => setClnSerialOverride(e.target.value)}
-                        className="w-full text-center font-mono font-black text-xs text-amber-950 bg-white border border-amber-300 rounded px-1 py-0.5 print:border-none print:bg-transparent"
-                      />
-                    ) : (
-                      <div className="font-mono font-bold text-slate-400">—</div>
-                    )}
+                    <input
+                      type="number"
+                      min={1}
+                      value={
+                        clnSerialOverride !== ''
+                          ? clnSerialOverride
+                          : activeEditingClnDoc?.serialNo
+                          ? String(activeEditingClnDoc.serialNo)
+                          : String(unifiedRunningSerial)
+                      }
+                      onChange={(e) => setClnSerialOverride(e.target.value)}
+                      className="w-full text-center font-mono font-black text-xs text-amber-950 bg-white border border-amber-300 rounded px-1 py-0.5 print:border-none print:bg-transparent"
+                    />
                   </td>
                   <td className="w-[20%] border-r border-black p-1.5 text-center font-bold">
                     Operator EPF No
@@ -4007,7 +3932,7 @@ export function NeedleManagement({
       {/* ================================================================= */}
       {subTab === 'recordBlunt' && (
         <div className="max-w-4xl mx-auto space-y-4">
-          {renderSerialCounterBar(selectedBluntSeries?.key || null)}
+          {renderSerialCounterBar('BLUNT')}
           {needleTypes.length === 0 ? (
             <div className="bg-white rounded-2xl border-2 border-dashed border-slate-300 p-10 text-center space-y-3">
               <Pin className="w-9 h-9 text-slate-300 mx-auto" />
@@ -4037,23 +3962,17 @@ export function NeedleManagement({
                   </div>
                   <div>
                     <h3 className="text-sm font-extrabold">
-                      Record Blunt Needle (With Per-Size Running Serial Number)
+                      Record Blunt Needle (Shared Blunt &amp; Missing Serial Number)
                     </h3>
                     <p className="text-[11px] text-blue-200">
-                      Blunt saha Missing walata needle size eka anuwa auto serial number ekak yanawa.
+                      Blunt saha Missing walata needle type/size eka anuwa wenas nowana ekama running serial number ekak auto yanawa.
                     </p>
                   </div>
                 </div>
-                {selectedBluntSeries && selectedBluntCurrentSerial !== null ? (
-                  <span className="px-3.5 py-1.5 rounded-xl bg-amber-400 text-persian-950 text-xs font-black font-mono shadow-xs">
-                    {selectedBluntSeries.label} Running No: #
-                    {bluntSerialOverride !== '' ? bluntSerialOverride : selectedBluntCurrentSerial}
-                  </span>
-                ) : (
-                  <span className="px-3 py-1 rounded-lg bg-amber-400/20 text-amber-200 border border-amber-300/30 text-[11px] font-extrabold">
-                    BLUNT (Numbered)
-                  </span>
-                )}
+                <span className="px-3.5 py-1.5 rounded-xl bg-amber-400 text-persian-950 text-xs font-black font-mono shadow-xs">
+                  Running No: #
+                  {bluntSerialOverride !== '' ? bluntSerialOverride : unifiedRunningSerial}
+                </span>
               </div>
 
               <div className="p-5 space-y-5">
@@ -4190,10 +4109,7 @@ export function NeedleManagement({
                     </label>
                     <select
                       value={bluntNeedleId}
-                      onChange={(e) => {
-                        setBluntNeedleId(Number(e.target.value));
-                        setBluntSerialOverride('');
-                      }}
+                      onChange={(e) => setBluntNeedleId(Number(e.target.value))}
                       className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-bold text-slate-800 outline-none focus:border-persian-500"
                     >
                       <option value={0}>-- Select Needle Spec --</option>
@@ -4213,34 +4129,33 @@ export function NeedleManagement({
                     <input
                       type="number"
                       min={1}
-                      disabled={!selectedBluntSeries}
                       value={
-                        selectedBluntSeries
-                          ? bluntSerialOverride !== ''
-                            ? bluntSerialOverride
-                            : String(selectedBluntCurrentSerial ?? 1)
-                          : ''
+                        bluntSerialOverride !== ''
+                          ? bluntSerialOverride
+                          : String(unifiedRunningSerial)
                       }
                       onChange={(e) => setBluntSerialOverride(e.target.value)}
-                      placeholder="Select Needle First"
-                      className="w-full bg-amber-50 border-2 border-amber-400 rounded-xl p-2.5 text-xs font-mono font-black text-amber-950 outline-none focus:border-persian-600 disabled:opacity-50"
+                      className="w-full bg-amber-50 border-2 border-amber-400 rounded-xl p-2.5 text-xs font-mono font-black text-amber-950 outline-none focus:border-persian-600"
                     />
                   </div>
                 </div>
 
                 {/* Live Serial + Stock Impact Preview */}
-                {selectedBluntNeedle && selectedBluntSeries && selectedBluntCurrentSerial !== null && (
+                {selectedBluntNeedle && (
                   <div className="rounded-xl border border-amber-300 bg-amber-50/80 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-amber-950">
                     <span>
-                      Series <strong>{selectedBluntSeries.label}</strong> Serial No:{' '}
+                      Shared Blunt &amp; Missing Serial No:{' '}
                       <strong className="font-mono text-sm">
-                        #{bluntSerialOverride !== '' ? bluntSerialOverride : selectedBluntCurrentSerial}
+                        #{bluntSerialOverride !== '' ? bluntSerialOverride : unifiedRunningSerial}
                       </strong>{' '}
                       <span className="text-amber-800 font-normal">
                         (Next after save: #
-                        {(bluntSerialOverride !== ''
-                          ? Math.max(1, Math.floor(Number(bluntSerialOverride) || 1))
-                          : selectedBluntCurrentSerial) + 1}
+                        {Math.max(
+                          unifiedRunningSerial,
+                          bluntSerialOverride !== ''
+                            ? Math.max(1, Math.floor(Number(bluntSerialOverride) || 1))
+                            : unifiedRunningSerial
+                        ) + 1}
                         )
                       </span>
                     </span>
@@ -4258,11 +4173,9 @@ export function NeedleManagement({
                     type="submit"
                     className="px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold shadow-sm transition cursor-pointer"
                   >
-                    Save BLUNT Record
-                    {selectedBluntSeries && selectedBluntCurrentSerial !== null
-                      ? ` (#${bluntSerialOverride !== '' ? bluntSerialOverride : selectedBluntCurrentSerial})`
-                      : ''}{' '}
-                    &amp; Deduct 1 Pc
+                    Save BLUNT Record (#
+                    {bluntSerialOverride !== '' ? bluntSerialOverride : unifiedRunningSerial}) &amp;
+                    Deduct 1 Pc
                   </button>
                 </div>
               </div>

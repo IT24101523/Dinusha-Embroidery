@@ -80,6 +80,22 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 
+const LiveClockBadge = React.memo(function LiveClockBadge() {
+  const [nowText, setNowText] = useState<string>('');
+  useEffect(() => {
+    const updateClock = () => setNowText(new Date().toLocaleTimeString());
+    updateClock();
+    const timer = setInterval(updateClock, 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <div className="bg-persian-800/90 border border-persian-600/50 rounded-xl px-3 py-1.5 flex items-center gap-2 text-xs text-blue-100 font-mono">
+      <Clock className="w-3.5 h-3.5 text-amber-300" />
+      <span>{nowText || '--:--:--'}</span>
+    </div>
+  );
+});
+
 const STORAGE_COMPANIES_KEY = 'dinusha_companies_master';
 const STORAGE_MACHINES_KEY = 'dinusha_machines_v2';
 const STORAGE_STYLES_KEY = 'dinusha_styles_v3';
@@ -252,8 +268,6 @@ export function ProductionManagement({
   // Backing items synced from Normal Inventory (category === 'Backing')
   const [inventoryBackings, setInventoryBackings] = useState<string[]>([]);
 
-  // Live clock for editor & floor display headers
-  const [liveTime, setLiveTime] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
@@ -348,14 +362,6 @@ export function ProductionManagement({
     }
   }, [subTab]);
 
-  // Live clock interval
-  useEffect(() => {
-    const updateClock = () => setLiveTime(new Date().toLocaleTimeString());
-    updateClock();
-    const timer = setInterval(updateClock, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   const needleSpecOptions = useMemo(() => {
     const merged = new Set<string>([...stockNeedles, ...(initialBundle.needles || [])]);
     return Array.from(merged);
@@ -403,67 +409,85 @@ export function ProductionManagement({
 
   const machineOperatorEmployees = productionFloorEmployees;
 
+  // O(1) employee label resolution lookup (replaces nested loops during typing & Gantt renders)
+  const staffLabelLookup = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const emp of productionFloorEmployees) {
+      const canonical = formatProductionStaffLabel(emp);
+      map.set(canonical.toLowerCase(), canonical);
+      map.set(`epf #${emp.epfNo} - ${emp.fullName}`.toLowerCase(), canonical);
+      map.set(emp.fullName.trim().toLowerCase(), canonical);
+    }
+    return map;
+  }, [productionFloorEmployees]);
+
   // Validate and resolve an operator/helper label against real active production staff (excluding checkers)
   const resolveRealEmployeeLabel = (rawName: string | undefined | null): string => {
     if (!rawName) return '';
     const trimmed = rawName.trim();
-    if (!trimmed || trimmed.toLowerCase() === 'unassigned' || trimmed.toLowerCase() === 'none') {
-      return '';
-    }
+    if (!trimmed) return '';
     const lower = trimmed.toLowerCase();
-    for (const emp of productionFloorEmployees) {
-      const canonical = formatProductionStaffLabel(emp);
-      const legacyEpfLabel = `epf #${emp.epfNo} - ${emp.fullName}`.toLowerCase();
-      if (
-        canonical.toLowerCase() === lower ||
-        legacyEpfLabel === lower ||
-        emp.fullName.trim().toLowerCase() === lower
-      ) {
-        return canonical;
-      }
-    }
-    return '';
+    if (lower === 'unassigned' || lower === 'none') return '';
+    return staffLabelLookup.get(lower) || '';
   };
+
+  // Precompute deduplicated per-machine crew + reverse employee -> machine lookup once per machines/staff change
+  const machineCrewLookup = useMemo(() => {
+    const assignedOpByKey = new Map<string, string>();
+    const assignedHelpByKey = new Map<string, string>();
+    const ownerByEmpLower = new Map<string, MachineEntity>();
+    const claimedLower = new Set<string>();
+    let unassignedCount = 0;
+
+    for (const m of machines) {
+      const rawOp = (m.operatorName || '').trim().toLowerCase();
+      let op = rawOp && rawOp !== 'unassigned' && rawOp !== 'none' ? staffLabelLookup.get(rawOp) || '' : '';
+      if (op && claimedLower.has(op.toLowerCase())) {
+        op = '';
+      }
+      if (op) {
+        const opLow = op.toLowerCase();
+        claimedLower.add(opLow);
+        ownerByEmpLower.set(opLow, m);
+      } else {
+        unassignedCount += 1;
+      }
+
+      const rawHelp = (m.helperName || '').trim().toLowerCase();
+      let help =
+        rawHelp && rawHelp !== 'unassigned' && rawHelp !== 'none'
+          ? staffLabelLookup.get(rawHelp) || 'None'
+          : 'None';
+      if (help !== 'None' && claimedLower.has(help.toLowerCase())) {
+        help = 'None';
+      }
+      if (help !== 'None') {
+        const helpLow = help.toLowerCase();
+        claimedLower.add(helpLow);
+        ownerByEmpLower.set(helpLow, m);
+      }
+
+      const key = m.id || m.name;
+      assignedOpByKey.set(key, op);
+      assignedHelpByKey.set(key, help);
+    }
+
+    return {
+      assignedOpByKey,
+      assignedHelpByKey,
+      ownerByEmpLower,
+      unassignedCount,
+    };
+  }, [machines, staffLabelLookup]);
 
   const getMachineAssignedOperator = (mac: MachineEntity | undefined | null): string => {
     if (!mac) return '';
-    const resolved = resolveRealEmployeeLabel(mac.operatorName);
-    if (!resolved) return '';
-    const targetLower = resolved.toLowerCase();
-    // Ensure an operator is never duplicated across an earlier machine
-    for (const m of machines) {
-      if (m.id === mac.id || m.name === mac.name) break;
-      const earlierOp = resolveRealEmployeeLabel(m.operatorName);
-      const earlierHelp = resolveRealEmployeeLabel(m.helperName);
-      if (
-        (earlierOp && earlierOp.toLowerCase() === targetLower) ||
-        (earlierHelp && earlierHelp.toLowerCase() === targetLower)
-      ) {
-        return '';
-      }
-    }
-    return resolved;
+    return machineCrewLookup.assignedOpByKey.get(mac.id || mac.name) || '';
   };
 
   const getMachineAssignedHelper = (mac: MachineEntity | undefined | null): string => {
     if (!mac) return 'None';
-    const resolved = resolveRealEmployeeLabel(mac.helperName);
-    if (!resolved) return 'None';
-    const targetLower = resolved.toLowerCase();
-    const ownOp = getMachineAssignedOperator(mac);
-    if (ownOp && ownOp.toLowerCase() === targetLower) return 'None';
-    for (const m of machines) {
-      if (m.id === mac.id || m.name === mac.name) break;
-      const earlierOp = resolveRealEmployeeLabel(m.operatorName);
-      const earlierHelp = resolveRealEmployeeLabel(m.helperName);
-      if (
-        (earlierOp && earlierOp.toLowerCase() === targetLower) ||
-        (earlierHelp && earlierHelp.toLowerCase() === targetLower)
-      ) {
-        return 'None';
-      }
-    }
-    return resolved;
+    return machineCrewLookup.assignedHelpByKey.get(mac.id || mac.name) || 'None';
   };
 
   // Find if an employee is already assigned (as Operator or Helper) to any OTHER machine
@@ -474,25 +498,16 @@ export function ProductionManagement({
   ): MachineEntity | null => {
     const resolved = resolveRealEmployeeLabel(empLabelRaw);
     if (!resolved) return null;
-    const targetLower = resolved.toLowerCase();
-    for (const m of machines) {
-      if (excludeMachineId && m.id === excludeMachineId) continue;
-      if (
-        excludeMachineName &&
-        m.name.trim().toLowerCase() === excludeMachineName.trim().toLowerCase()
-      ) {
-        continue;
-      }
-      const mOp = getMachineAssignedOperator(m);
-      const mHelp = getMachineAssignedHelper(m);
-      if (
-        (mOp && mOp.toLowerCase() === targetLower) ||
-        (mHelp !== 'None' && mHelp.toLowerCase() === targetLower)
-      ) {
-        return m;
-      }
+    const owner = machineCrewLookup.ownerByEmpLower.get(resolved.toLowerCase());
+    if (!owner) return null;
+    if (excludeMachineId && owner.id === excludeMachineId) return null;
+    if (
+      excludeMachineName &&
+      owner.name.trim().toLowerCase() === excludeMachineName.trim().toLowerCase()
+    ) {
+      return null;
     }
-    return null;
+    return owner;
   };
 
   const getCompanyColor = (companyName: string) => {
@@ -3143,10 +3158,7 @@ export function ProductionManagement({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <div className="bg-persian-800/90 border border-persian-600/50 rounded-xl px-3 py-1.5 flex items-center gap-2 text-xs text-blue-100 font-mono">
-              <Clock className="w-3.5 h-3.5 text-amber-300" />
-              <span>{liveTime || '--:--:--'}</span>
-            </div>
+            <LiveClockBadge />
 
             {subTab === 'strikeOff' && (
               <button
@@ -4129,9 +4141,11 @@ export function ProductionManagement({
                     Actual Qty Locked Until {planDate} Ends (Fill Tomorrow / Pahuwada)
                   </span>
                 ) : (dateStatusMap.get(planDate)?.pendingActualBlocks ?? 0) > 0 ? (
-                  <span className="text-[11px] bg-rose-600 text-white px-2.5 py-0.5 rounded-md font-extrabold inline-flex items-center gap-1 shadow-2xs animate-pulse">
-                    <AlertCircle className="w-3 h-3" />
-                    {dateStatusMap.get(planDate)?.pendingActualBlocks} Block(s) Need Actual Qty Filled!
+                  <span className="text-[11px] bg-rose-600 text-white px-2.5 py-0.5 rounded-md font-extrabold inline-flex items-center gap-1 shadow-2xs">
+                    <AlertCircle className="w-3 h-3 shrink-0" />
+                    <span>
+                      {dateStatusMap.get(planDate)?.pendingActualBlocks} Block(s) Need Actual Qty Filled!
+                    </span>
                   </span>
                 ) : (
                   <span className="text-[11px] bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded-md border border-emerald-200 font-bold inline-flex items-center gap-1">
@@ -4143,11 +4157,11 @@ export function ProductionManagement({
 
               <div className="flex flex-wrap items-center gap-3 text-xs">
                 {/* Unassigned Machine Operator Warning Badge */}
-                {machines.some((m) => !getMachineAssignedOperator(m)) && (
+                {machineCrewLookup.unassignedCount > 0 && (
                   <span className="text-[11px] bg-rose-50 text-rose-800 px-2.5 py-1 rounded-lg border border-rose-300 font-extrabold inline-flex items-center gap-1 shadow-2xs">
                     <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
                     <span>
-                      {machines.filter((m) => !getMachineAssignedOperator(m)).length} Machine(s) Need Operator Assigned
+                      {machineCrewLookup.unassignedCount} Machine(s) Need Operator Assigned
                     </span>
                   </span>
                 )}
@@ -4528,7 +4542,7 @@ export function ProductionManagement({
                               <span
                                 className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
                                   !hasValidOp
-                                    ? 'bg-rose-100 text-rose-800 border-rose-300 animate-pulse'
+                                    ? 'bg-rose-100 text-rose-800 border-rose-300'
                                     : mac.status === 'Active'
                                     ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
                                     : mac.status === 'Setup'
@@ -4781,7 +4795,7 @@ export function ProductionManagement({
                                     isPastNeedsActual
                                       ? 'bg-rose-50/95 border-rose-500 ring-2 ring-rose-300'
                                       : `${cStyle.bg} ${cStyle.border}`
-                                  } border rounded-lg px-3 py-2 shadow-2xs hover:shadow-md transition-all flex flex-col justify-between text-left relative group select-none ${
+                                  } border rounded-lg px-3 py-2 shadow-2xs hover:shadow-md transition-shadow flex flex-col justify-between text-left relative group select-none overflow-hidden ${
                                     isResizingThis
                                       ? 'ring-2 ring-persian-600 shadow-lg z-30 cursor-ew-resize'
                                       : isInlinePlan || isInlineActual
@@ -4815,8 +4829,8 @@ export function ProductionManagement({
                                     <span className="w-1 h-6 rounded-full bg-slate-400/70 group-hover/rhandle:bg-persian-700 transition-colors" />
                                   </div>
 
-                                  <div className="flex items-center justify-between gap-1 mb-0.5 w-full">
-                                    <div className="flex items-center gap-1 min-w-0">
+                                  <div className="flex items-center justify-between gap-1.5 mb-0.5 w-full min-w-0">
+                                    <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
                                       <GripVertical className="w-3 h-3 text-slate-400 shrink-0" />
                                       <span
                                         className={`text-[9px] font-black uppercase tracking-wider truncate ${
@@ -4826,7 +4840,7 @@ export function ProductionManagement({
                                         {st.clientName}
                                       </span>
                                       <span
-                                        className={`text-[9px] font-mono font-extrabold px-1.5 py-0.2 rounded border shrink-0 ${
+                                        className={`text-[9px] font-mono font-extrabold px-1 py-0.2 rounded border shrink-0 whitespace-nowrap ${
                                           isResizingThis
                                             ? 'bg-persian-800 text-white border-persian-900'
                                             : 'bg-white/85 text-slate-700 border-slate-300/80'
@@ -4835,8 +4849,8 @@ export function ProductionManagement({
                                       >
                                         {timeInfo.shortText}
                                       </span>
-                                      {isPastNeedsActual && (
-                                        <span className="bg-rose-600 text-white text-[8px] font-black px-1 py-0.2 rounded uppercase tracking-wider shrink-0">
+                                      {isPastNeedsActual && effSpanHours > 4 && (
+                                        <span className="bg-rose-600 text-white text-[8px] font-black px-1 py-0.2 rounded uppercase tracking-wider shrink-0 whitespace-nowrap">
                                           Fill Actual!
                                         </span>
                                       )}
@@ -4848,8 +4862,8 @@ export function ProductionManagement({
                                         title="Click to duplicate this order onto another machine"
                                         className="text-[9px] bg-white/90 hover:bg-persian-50 border border-slate-200/80 px-1.5 py-0.5 rounded font-bold text-persian-700 inline-flex items-center gap-0.5 cursor-pointer shadow-2xs"
                                       >
-                                        <Copy className="w-2.5 h-2.5" />
-                                        <span>Duplicate</span>
+                                        <Copy className="w-2.5 h-2.5 shrink-0" />
+                                        {effSpanHours >= 5 && <span>Duplicate</span>}
                                       </button>
                                       <button
                                         type="button"
@@ -4981,7 +4995,7 @@ export function ProductionManagement({
                                         type="button"
                                         onClick={(e) => startInlineBlockQtyEdit(st, 'actual', e)}
                                         title="Past day ended! Click to fill Actual Done Qty now"
-                                        className="bg-rose-600 hover:bg-rose-700 text-white ring-2 ring-rose-300 px-2 py-0.5 rounded text-[10px] font-extrabold inline-flex items-center gap-1 shadow-xs animate-pulse cursor-text"
+                                        className="bg-rose-600 hover:bg-rose-700 text-white ring-2 ring-rose-300 px-2 py-0.5 rounded text-[10px] font-extrabold inline-flex items-center gap-1 shadow-xs cursor-text"
                                       >
                                         <span>Fill Act: 0</span>
                                         <Pencil className="w-2.5 h-2.5 text-rose-100" />
