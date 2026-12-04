@@ -40,6 +40,12 @@ import {
 import { NeedleTypeItem } from '@/components/needle/needle-management';
 import { NormalInventoryItem } from '@/components/inventory/normal-inventory-management';
 import {
+  ThreadPurchaseOrderModal,
+  ThreadPurchaseOrderSource,
+  computeStyleThreadSummary,
+  THREAD_WASTAGE_MULTIPLIER,
+} from './thread-purchase-order-modal';
+import {
   CalendarClock,
   Monitor,
   Shirt,
@@ -222,6 +228,36 @@ interface ProductionManagementProps {
   userRole?: UserRole | null;
   userLabel?: string | null;
   styleInOutBundle?: StyleInOutBundle;
+}
+
+function packGanttBlockLanes(blocks: ProductionBlockEntity[]): {
+  laneById: Map<string, number>;
+  laneCount: number;
+  laneEndHours: number[];
+} {
+  const sorted = [...blocks].sort(
+    (a, b) => a.startHour - b.startHour || a.id.localeCompare(b.id)
+  );
+  const laneEndHours: number[] = [];
+  const laneById = new Map<string, number>();
+
+  for (const b of sorted) {
+    const bEnd = Math.min(11, b.startHour + b.spanHours - 1);
+    let assignedLane = laneEndHours.findIndex((lastEnd) => lastEnd < b.startHour);
+    if (assignedLane === -1) {
+      assignedLane = laneEndHours.length;
+      laneEndHours.push(bEnd);
+    } else {
+      laneEndHours[assignedLane] = bEnd;
+    }
+    laneById.set(b.id, assignedLane);
+  }
+
+  return {
+    laneById,
+    laneCount: Math.max(1, laneEndHours.length),
+    laneEndHours,
+  };
 }
 
 function createEmptyPart(defaultNeedle = '', defaultBacking = 'No Backing'): StylePartItem {
@@ -849,48 +885,12 @@ export function ProductionManagement({
     [draftSizes]
   );
 
-  const THREAD_WASTAGE_MULTIPLIER = 1.25;
+  const styleThreadSummary = useMemo(
+    () => computeStyleThreadSummary(draftParts, THREAD_WASTAGE_MULTIPLIER),
+    [draftParts]
+  );
 
-  const styleThreadSummary = useMemo(() => {
-    const map = new Map<
-      string,
-      { color: string; shade: string; brand: string; totalCones: number; partCount: number }
-    >();
-
-    draftParts.forEach((part) => {
-      const seenInPart = new Set<string>();
-      part.threads.forEach((thread) => {
-        const cones =
-          (thread.mLen * THREAD_WASTAGE_MULTIPLIER * part.qty) / (thread.cLen || 5000);
-        const colorLabel = thread.color.trim();
-        const shadeLabel = thread.shade.trim();
-        const brandLabel = (thread.brand || '').trim();
-
-        if (!colorLabel && !shadeLabel && cones <= 0) return;
-
-        const key = `${colorLabel.toLowerCase()}||${shadeLabel.toLowerCase()}||${brandLabel.toLowerCase()}`;
-        const existing = map.get(key);
-        if (existing) {
-          existing.totalCones += cones;
-          if (!seenInPart.has(key)) {
-            existing.partCount += 1;
-            seenInPart.add(key);
-          }
-        } else {
-          map.set(key, {
-            color: colorLabel || 'Unnamed Color',
-            shade: shadeLabel || '—',
-            brand: brandLabel || '—',
-            totalCones: cones,
-            partCount: 1,
-          });
-          seenInPart.add(key);
-        }
-      });
-    });
-
-    return Array.from(map.values());
-  }, [draftParts]);
+  const [threadPoSource, setThreadPoSource] = useState<ThreadPurchaseOrderSource | null>(null);
 
   // Ensure draft parts use an actual registered needle when stockNeedles loads
   useEffect(() => {
@@ -1085,11 +1085,11 @@ export function ProductionManagement({
       prev.map((part, idx) =>
         idx === targetIdx
           ? {
-              ...part,
-              backing: firstPart.backing,
-              needle: firstPart.needle,
-              threads: clonedThreads.map((t) => ({ ...t })),
-            }
+            ...part,
+            backing: firstPart.backing,
+            needle: firstPart.needle,
+            threads: clonedThreads.map((t) => ({ ...t })),
+          }
           : part
       )
     );
@@ -1106,16 +1106,15 @@ export function ProductionManagement({
         idx === 0
           ? part
           : {
-              ...part,
-              backing: firstPart.backing,
-              needle: firstPart.needle,
-              threads: firstPart.threads.map((t) => ({ ...t })),
-            }
+            ...part,
+            backing: firstPart.backing,
+            needle: firstPart.needle,
+            threads: firstPart.threads.map((t) => ({ ...t })),
+          }
       )
     );
     showSuccess(
-      `Copied Part 1 (${firstPart.name || 'Part 1'}) thread colours, backing & needle to all ${
-        draftParts.length - 1
+      `Copied Part 1 (${firstPart.name || 'Part 1'}) thread colours, backing & needle to all ${draftParts.length - 1
       } other part(s).`
     );
   };
@@ -1143,12 +1142,12 @@ export function ProductionManagement({
       prev.map((part, idx) =>
         idx === pIdx
           ? {
-              ...part,
-              threads: [
-                ...part.threads,
-                { color: '', shade: '', brand: 'Madeira', mLen: 0, cLen: 5000 },
-              ],
-            }
+            ...part,
+            threads: [
+              ...part.threads,
+              { color: '', shade: '', brand: 'Madeira', mLen: 0, cLen: 5000 },
+            ],
+          }
           : part
       )
     );
@@ -1501,10 +1500,10 @@ export function ProductionManagement({
           style.sizeBreakdown.length > 0
             ? style.sizeBreakdown.some((sz) => sz.size === doneSizeFilter)
             : plans.some(
-                (p) =>
-                  (p.styleId === style.id || p.styleName === style.name) &&
-                  p.size === doneSizeFilter
-              );
+              (p) =>
+                (p.styleId === style.id || p.styleName === style.name) &&
+                p.size === doneSizeFilter
+            );
         if (!hasSize) return false;
       }
       if (doneSearchQuery.trim()) {
@@ -1847,25 +1846,19 @@ export function ProductionManagement({
     const spanHours = endObj.col - startObj.col + 1;
     const endCol = startCol + spanHours - 1;
 
-    // Check overlapping hours on the same machine, scheduleDate, and shift
-    const machinePlans = plans.filter(
-      (p) =>
-        p.date === scheduleDate &&
-        p.shift === planShift &&
-        p.machineName === planMachineName
-    );
-    const overlap = machinePlans.find((existing) => {
+    // Detect if another style/job already runs on this machine during these hours (parallel run supported)
+    const parallelSiblings = plans.filter((existing) => {
+      if (
+        existing.date !== scheduleDate ||
+        existing.shift !== planShift ||
+        existing.machineName !== planMachineName
+      ) {
+        return false;
+      }
       const exStart = existing.startHour;
       const exEnd = existing.startHour + existing.spanHours - 1;
       return startCol <= exEnd && endCol >= exStart;
     });
-
-    if (overlap) {
-      showError(
-        `${planMachineName} already has "${overlap.styleCode || overlap.styleName}" scheduled on ${scheduleDate} during H${overlap.startHour}–H${overlap.startHour + overlap.spanHours - 1}. Click that block to edit or choose free hours.`
-      );
-      return;
-    }
 
     if (!Number.isFinite(planQty) || planQty < 1 || planQty > 500000) {
       showError('Plan Qty must be between 1 and 500,000 Pcs.');
@@ -1924,13 +1917,11 @@ export function ProductionManagement({
       return;
     }
     showSuccess(
-      `Scheduled ${
-        selectedPlanStyle.code
-          ? `${selectedPlanStyle.code} (${selectedPlanStyle.name})`
-          : selectedPlanStyle.name
-      } on ${planMachineName} (${scheduleDate}) [H${startCol}–H${endCol}]${
-        parsedPastActualQty > 0 ? ` • Actual: ${parsedPastActualQty} Pcs` : ''
-      }.`
+      `Scheduled ${selectedPlanStyle.code
+        ? `${selectedPlanStyle.code} (${selectedPlanStyle.name})`
+        : selectedPlanStyle.name
+      } on ${planMachineName} (${scheduleDate}) [H${startCol}–H${endCol}]${parallelSiblings.length > 0 ? ' • Running in Parallel' : ''
+      }${parsedPastActualQty > 0 ? ` • Actual: ${parsedPastActualQty} Pcs` : ''}.`
     );
   };
 
@@ -2118,34 +2109,14 @@ export function ProductionManagement({
       const origStart = cur.block.startHour;
       const origEnd = Math.min(11, cur.block.startHour + cur.block.spanHours - 1);
 
-      const otherBlocks = plans.filter(
-        (p) =>
-          p.id !== cur.block.id &&
-          p.machineName === cur.block.machineName &&
-          p.date === cur.block.date &&
-          p.shift === cur.block.shift
-      );
-
+      // Parallel styles/blocks on the same machine are allowed, so edge resize can span any hour [1..11]
       let nextStart = origStart;
       let nextEnd = origEnd;
 
       if (cur.edge === 'end') {
-        let maxEnd = 11;
-        for (const ob of otherBlocks) {
-          if (ob.startHour > origStart) {
-            maxEnd = Math.min(maxEnd, ob.startHour - 1);
-          }
-        }
-        nextEnd = Math.max(origStart, Math.min(maxEnd, hoveredCol));
+        nextEnd = Math.max(origStart, Math.min(11, hoveredCol));
       } else {
-        let minStart = 1;
-        for (const ob of otherBlocks) {
-          const obEnd = ob.startHour + ob.spanHours - 1;
-          if (obEnd < origEnd) {
-            minStart = Math.max(minStart, obEnd + 1);
-          }
-        }
-        nextStart = Math.min(origEnd, Math.max(minStart, hoveredCol));
+        nextStart = Math.min(origEnd, Math.max(1, hoveredCol));
       }
 
       const nextSpan = Math.max(1, nextEnd - nextStart + 1);
@@ -2247,9 +2218,9 @@ export function ProductionManagement({
     const orderedMachines = (
       currentMacIdx >= 0
         ? [
-            ...machines.slice(currentMacIdx + 1),
-            ...machines.slice(0, currentMacIdx),
-          ]
+          ...machines.slice(currentMacIdx + 1),
+          ...machines.slice(0, currentMacIdx),
+        ]
         : machines.filter((m) => m.name !== block.machineName)
     ).filter((m) => Boolean(getMachineAssignedOperator(m)));
 
@@ -2400,7 +2371,7 @@ export function ProductionManagement({
     block: ProductionBlockEntity,
     targetMachineName: string,
     preferredStartCol: number
-  ): { startHour: number; spanHours: number; hasConflict: boolean } => {
+  ): { startHour: number; spanHours: number; hasConflict: boolean; isParallel: boolean } => {
     const clampedStart = Math.max(1, Math.min(11 - block.spanHours + 1, preferredStartCol));
     const clampedEnd = clampedStart + block.spanHours - 1;
 
@@ -2418,34 +2389,13 @@ export function ProductionManagement({
       return clampedStart <= exEnd && clampedEnd >= exStart;
     });
 
-    if (!directConflict) {
-      return { startHour: clampedStart, spanHours: block.spanHours, hasConflict: false };
-    }
-
-    // Check if the exact hovered column is free and fit within contiguous free hours
-    const hoveredFree = !otherBlocks.some(
-      (p) =>
-        preferredStartCol >= p.startHour &&
-        preferredStartCol <= p.startHour + p.spanHours - 1
-    );
-    if (hoveredFree) {
-      let maxEnd = preferredStartCol;
-      while (
-        maxEnd < Math.min(11, preferredStartCol + block.spanHours - 1) &&
-        !otherBlocks.some(
-          (p) => maxEnd + 1 >= p.startHour && maxEnd + 1 <= p.startHour + p.spanHours - 1
-        )
-      ) {
-        maxEnd++;
-      }
-      return {
-        startHour: preferredStartCol,
-        spanHours: maxEnd - preferredStartCol + 1,
-        hasConflict: false,
-      };
-    }
-
-    return { startHour: clampedStart, spanHours: block.spanHours, hasConflict: true };
+    // Always allow dropping onto any machine/hours (runs in parallel if hours overlap existing style)
+    return {
+      startHour: clampedStart,
+      spanHours: block.spanHours,
+      hasConflict: false,
+      isParallel: directConflict,
+    };
   };
 
   const handleBlockDragStart = (
@@ -2574,7 +2524,8 @@ export function ProductionManagement({
     setPlans((prev) => prev.map((b) => (b.id === saved.id ? saved : b)));
     const tInfo = formatBlockTimeRange(saved.startHour, saved.spanHours);
     showSuccess(
-      `Moved "${saved.styleCode || saved.styleName}" to ${saved.machineName} (${tInfo.startLabel} – ${tInfo.endFinishLabel} [H${saved.startHour}–H${saved.startHour + saved.spanHours - 1}]).`
+      `Moved "${saved.styleCode || saved.styleName}" to ${saved.machineName} (${tInfo.startLabel} – ${tInfo.endFinishLabel} [H${saved.startHour}–H${saved.startHour + saved.spanHours - 1}])${slot.isParallel ? ' • Running in Parallel' : ''
+      }.`
     );
   };
 
@@ -2938,8 +2889,8 @@ export function ProductionManagement({
 
     const spanHours = modalEndCol - modalStartCol + 1;
 
-    // Check overlap with other blocks on the target machine/date/shift
-    const overlap = plans.find((p) => {
+    // Parallel styles on the same machine & time slot are allowed (auto-stacked into parallel lanes)
+    const isParallelModal = plans.some((p) => {
       if (!asDuplicate && p.id === editingBlock.id) return false;
       if (
         p.machineName !== targetMachineName ||
@@ -2952,13 +2903,6 @@ export function ProductionManagement({
       const exEnd = p.startHour + p.spanHours - 1;
       return modalStartCol <= exEnd && modalEndCol >= exStart;
     });
-
-    if (overlap) {
-      showError(
-        `Time conflict on ${targetMachineName} with "${overlap.styleCode || overlap.styleName}" on H${overlap.startHour}–H${overlap.startHour + overlap.spanHours - 1}. Choose another Machine or Start/End Hour.`
-      );
-      return;
-    }
 
     setIsSubmitting(true);
     const res = await saveProductionBlockAction(
@@ -2987,9 +2931,9 @@ export function ProductionManagement({
     if (!res.success || !res.block) {
       showError(
         res.error ||
-          (asDuplicate
-            ? 'Failed to duplicate production block.'
-            : 'Failed to update production block.')
+        (asDuplicate
+          ? 'Failed to duplicate production block.'
+          : 'Failed to update production block.')
       );
       return;
     }
@@ -3015,8 +2959,9 @@ export function ProductionManagement({
     closeManageBlockModal();
     showSuccess(
       asDuplicate
-        ? `Duplicated block onto ${savedBlock.machineName} [H${savedBlock.startHour}–H${savedBlock.startHour + savedBlock.spanHours - 1}] (Plan: ${savedBlock.planQty} Pcs).`
-        : `Updated ${savedBlock.machineName}: Actual ${savedBlock.actualQty} / Plan ${savedBlock.planQty} Pcs.`
+        ? `Duplicated block onto ${savedBlock.machineName} [H${savedBlock.startHour}–H${savedBlock.startHour + savedBlock.spanHours - 1}]${isParallelModal ? ' (Parallel)' : ''
+        } (Plan: ${savedBlock.planQty} Pcs).`
+        : `Updated ${savedBlock.machineName}${isParallelModal ? ' (Parallel)' : ''}: Actual ${savedBlock.actualQty} / Plan ${savedBlock.planQty} Pcs.`
     );
   };
 
@@ -3241,18 +3186,16 @@ export function ProductionManagement({
                   setIsFloorFullscreen(true);
                 }
               }}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-                active
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${active
                   ? 'bg-persian-800 text-white shadow-sm'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
+                }`}
             >
               <Icon className="w-3.5 h-3.5" />
               <span>{tab.label}</span>
               <span
-                className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold ${
-                  active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
-                }`}
+                className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold ${active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
+                  }`}
               >
                 {tab.badge}
               </span>
@@ -3266,11 +3209,10 @@ export function ProductionManagement({
         <div
           role="status"
           aria-live="polite"
-          className={`rounded-xl px-4 py-3 border text-xs font-bold flex items-center justify-between gap-3 print:hidden ${
-            statusMsg.type === 'success'
+          className={`rounded-xl px-4 py-3 border text-xs font-bold flex items-center justify-between gap-3 print:hidden ${statusMsg.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
               : 'bg-rose-50 border-rose-200 text-rose-800'
-          }`}
+            }`}
         >
           <div className="flex items-center gap-2">
             {statusMsg.type === 'success' ? (
@@ -3431,29 +3373,27 @@ export function ProductionManagement({
                               const missingTitle =
                                 sm.missingParts.length > 0
                                   ? ` | Missing: ${sm.missingParts
-                                      .map((mp) => `${mp.partName} (-${mp.missingQty})`)
-                                      .join(', ')}`
+                                    .map((mp) => `${mp.partName} (-${mp.missingQty})`)
+                                    .join(', ')}`
                                   : '';
                               return (
                                 <span
                                   key={sm.size}
                                   title={`Size ${sm.size} — Order: ${sm.orderQty} | Complete Sets Done: ${sm.doneQty} (System: ${sm.systemDoneQty} + Admin: ${sm.manualDoneQty})${isMultiPart && sm.startedDoneQty > sm.doneQty ? ` | Started Sets: ${sm.startedDoneQty}` : ''} | Remaining: ${sm.remainingQty}${missingTitle}`}
-                                  className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${
-                                    sm.isSizeDone
+                                  className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${sm.isSizeDone
                                       ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
                                       : hasStartedActivity
-                                      ? 'bg-amber-50 text-amber-900 border-amber-200'
-                                      : 'bg-slate-100 text-slate-600 border-slate-200/70'
-                                  }`}
+                                        ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                        : 'bg-slate-100 text-slate-600 border-slate-200/70'
+                                    }`}
                                 >
                                   <span>
                                     {sm.size}:{' '}
                                     {hasStartedActivity
-                                      ? `${sm.doneQty}/${sm.orderQty}${
-                                          isMultiPart && sm.startedDoneQty > sm.doneQty
-                                            ? ` (${sm.startedDoneQty} max)`
-                                            : ''
-                                        }`
+                                      ? `${sm.doneQty}/${sm.orderQty}${isMultiPart && sm.startedDoneQty > sm.doneQty
+                                        ? ` (${sm.startedDoneQty} max)`
+                                        : ''
+                                      }`
                                       : sm.orderQty}
                                   </span>
                                   {sm.isSizeDone && (
@@ -3505,8 +3445,8 @@ export function ProductionManagement({
                               isMultiPart
                                 ? `Complete Sets Done: ${doneQty.toLocaleString()} (Sys ${systemDoneQty} + Adm ${manualDoneQty}) • Started: ${startedDoneQty.toLocaleString()} • Raw Part Pcs: ${rawSystemDonePartPcs.toLocaleString()}`
                                 : manualDoneQty > 0
-                                ? `System Blocks Done: ${systemDoneQty.toLocaleString()} Pcs + Admin Unrecorded Done: ${manualDoneQty.toLocaleString()} Pcs`
-                                : undefined
+                                  ? `System Blocks Done: ${systemDoneQty.toLocaleString()} Pcs + Admin Unrecorded Done: ${manualDoneQty.toLocaleString()} Pcs`
+                                  : undefined
                             }
                           >
                             <span className="text-[9px] font-bold text-emerald-700/85 block uppercase">
@@ -3562,8 +3502,8 @@ export function ProductionManagement({
                                   {deliv && deliv.incompleteOutSets > 0
                                     ? ` • +${deliv.incompleteOutSets} partial`
                                     : deliv && isMultiPart && deliv.rawOutPartPcs > 0
-                                    ? ` • ${deliv.rawOutPartPcs.toLocaleString()} part pcs`
-                                    : ''}
+                                      ? ` • ${deliv.rawOutPartPcs.toLocaleString()} part pcs`
+                                      : ''}
                                 </span>
                               </div>
                               <div className="text-right shrink-0">
@@ -3585,15 +3525,14 @@ export function ProductionManagement({
                                 <span
                                   key={pm.partName}
                                   title={`${pm.partName}: Done ${pm.doneQty} / Order ${pm.orderQty} (Planned: ${pm.plannedQty})`}
-                                  className={`px-1.5 py-0.5 rounded border font-mono text-[8.5px] font-bold ${
-                                    pm.missingForStartedDone > 0
+                                  className={`px-1.5 py-0.5 rounded border font-mono text-[8.5px] font-bold ${pm.missingForStartedDone > 0
                                       ? 'bg-amber-50 border-amber-300 text-amber-900'
                                       : pm.doneQty >= pm.orderQty && pm.orderQty > 0
-                                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                                      : pm.doneQty > 0 || pm.plannedQty > 0
-                                      ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
-                                      : 'bg-slate-50 border-slate-200 text-slate-500'
-                                  }`}
+                                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                        : pm.doneQty > 0 || pm.plannedQty > 0
+                                          ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                                          : 'bg-slate-50 border-slate-200 text-slate-500'
+                                    }`}
                                 >
                                   {pm.partName}: {pm.doneQty}
                                   {pm.missingForStartedDone > 0
@@ -3604,11 +3543,10 @@ export function ProductionManagement({
                             </div>
                             {startedDoneQty > 0 && (
                               <div
-                                className={`px-2 py-1 rounded-lg border text-[9px] font-bold leading-snug ${
-                                  incompleteDoneSets > 0
+                                className={`px-2 py-1 rounded-lg border text-[9px] font-bold leading-snug ${incompleteDoneSets > 0
                                     ? 'bg-amber-50 border-amber-300 text-amber-950'
                                     : 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                                }`}
+                                  }`}
                               >
                                 {missingNoteText}
                               </div>
@@ -3690,11 +3628,10 @@ export function ProductionManagement({
                       }
                     }}
                     required
-                    className={`w-full border rounded-lg p-2 text-xs font-semibold outline-none focus:border-persian-500 ${
-                      isSuperAdmin && scheduleDate < todayStr
+                    className={`w-full border rounded-lg p-2 text-xs font-semibold outline-none focus:border-persian-500 ${isSuperAdmin && scheduleDate < todayStr
                         ? 'bg-amber-50 border-amber-400 text-amber-950'
                         : 'bg-slate-50 border-slate-300'
-                    }`}
+                      }`}
                   />
                 </div>
 
@@ -3920,19 +3857,18 @@ export function ProductionManagement({
                         const pm =
                           sMetric?.isMultiPart && planPartName
                             ? sMetric.partMetrics.find(
-                                (p) =>
-                                  p.partName.trim().toLowerCase() ===
-                                  planPartName.trim().toLowerCase()
-                              )
+                              (p) =>
+                                p.partName.trim().toLowerCase() ===
+                                planPartName.trim().toLowerCase()
+                            )
                             : undefined;
                         const partSz = pm?.bySize.get(sz.size.trim().toUpperCase());
                         let labelText = `${sz.size} (${sz.qty.toLocaleString()} Pcs)`;
                         if (sMetric?.isMultiPart && partSz) {
                           labelText =
                             partSz.doneQty > 0
-                              ? `${sz.size} (${planPartName}: ${partSz.doneQty}/${sz.qty}${
-                                  partSz.doneQty >= sz.qty ? ' ✓' : ` • Rem ${partSz.remainingQty}`
-                                } | Sets: ${sm?.doneQty || 0}/${sz.qty})`
+                              ? `${sz.size} (${planPartName}: ${partSz.doneQty}/${sz.qty}${partSz.doneQty >= sz.qty ? ' ✓' : ` • Rem ${partSz.remainingQty}`
+                              } | Sets: ${sm?.doneQty || 0}/${sz.qty})`
                               : `${sz.size} (${planPartName}: 0/${sz.qty} • Sets: ${sm?.doneQty || 0}/${sz.qty})`;
                         } else if (sm && sm.doneQty > 0) {
                           labelText = sm.isSizeDone
@@ -4016,9 +3952,8 @@ export function ProductionManagement({
                 <div>
                   <label
                     htmlFor={`${uid}-plan-operator`}
-                    className={`block text-[10px] font-bold mb-1 ${
-                      !planOperator ? 'text-rose-700' : 'text-slate-600'
-                    }`}
+                    className={`block text-[10px] font-bold mb-1 ${!planOperator ? 'text-rose-700' : 'text-slate-600'
+                      }`}
                   >
                     {!planOperator ? '⚠️ Assign Operator *' : 'Machine Operator *'}
                   </label>
@@ -4035,11 +3970,10 @@ export function ProductionManagement({
                       }
                     }}
                     required
-                    className={`w-full rounded-lg p-2 text-xs font-semibold outline-none ${
-                      !planOperator
+                    className={`w-full rounded-lg p-2 text-xs font-semibold outline-none ${!planOperator
                         ? 'bg-rose-50 border-2 border-rose-500 text-rose-900 ring-1 ring-rose-200'
                         : 'bg-slate-50 border border-slate-300 text-slate-800 focus:border-persian-500'
-                    }`}
+                      }`}
                   >
                     <option value="">
                       {machineOperatorEmployees.length === 0
@@ -4123,6 +4057,40 @@ export function ProductionManagement({
                   </button>
                 </div>
               </div>
+
+              {(() => {
+                const sObj = SHIFT_HOURS.find((h) => h.value === planStartTime);
+                const eObj = SHIFT_HOURS.find((h) => h.value === planEndTime);
+                if (!sObj || !eObj || sObj.col > eObj.col || !planMachineName) return null;
+                const overlappingBlocks = plans.filter((p) => {
+                  if (
+                    p.date !== scheduleDate ||
+                    p.shift !== planShift ||
+                    p.machineName !== planMachineName
+                  ) {
+                    return false;
+                  }
+                  const pEnd = p.startHour + p.spanHours - 1;
+                  return sObj.col <= pEnd && eObj.col >= p.startHour;
+                });
+                if (overlappingBlocks.length === 0) return null;
+                const runningNames = overlappingBlocks
+                  .map((b) =>
+                    b.styleCode
+                      ? `${b.styleCode} (${b.partName || b.size})`
+                      : `${b.styleName} (${b.partName || b.size})`
+                  )
+                  .join(', ');
+                return (
+                  <div className="mt-2 px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-[11px] font-bold text-indigo-900 flex flex-wrap items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <span>
+                      Parallel Mode ({overlappingBlocks.length + 1} Styles): {planMachineName} ekata me welawema dan{' '}
+                      <strong>{runningNames}</strong> run wenawa — Push kalama eka para parallel run wei.
+                    </span>
+                  </div>
+                );
+              })()}
             </form>
           </section>
 
@@ -4186,12 +4154,11 @@ export function ProductionManagement({
                     type="date"
                     value={planDate}
                     onChange={(e) => selectViewingDate(e.target.value)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-bold outline-none transition ${
-                      planDate < todayStr &&
-                      (dateStatusMap.get(planDate)?.pendingActualBlocks ?? 0) > 0
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold outline-none transition ${planDate < todayStr &&
+                        (dateStatusMap.get(planDate)?.pendingActualBlocks ?? 0) > 0
                         ? 'bg-rose-50 border-2 border-rose-500 text-rose-900 ring-2 ring-rose-200'
                         : 'bg-white border border-slate-300 text-persian-800'
-                    }`}
+                      }`}
                   />
 
                   <button
@@ -4200,11 +4167,10 @@ export function ProductionManagement({
                       setCalendarMonth(planDate.slice(0, 7));
                       setIsCalendarOpen((prev) => !prev);
                     }}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 border transition cursor-pointer shadow-2xs ${
-                      pendingActualDates.length > 0
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 border transition cursor-pointer shadow-2xs ${pendingActualDates.length > 0
                         ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700 ring-2 ring-rose-300'
                         : 'bg-white hover:bg-slate-100 text-persian-800 border-slate-300'
-                    }`}
+                      }`}
                     title="Open Production Calendar (Red dates = Past days needing Actual Qty)"
                   >
                     <Calendar className="w-3.5 h-3.5" />
@@ -4298,22 +4264,21 @@ export function ProductionManagement({
                                 isPastPending
                                   ? `${cell.dateStr}: ${dStat?.pendingActualBlocks} block(s) need Actual Qty filled! Click to open.`
                                   : isPastDone
-                                  ? `${cell.dateStr}: All ${dStat?.totalBlocks} block(s) Actuals completed.`
-                                  : hasScheduled
-                                  ? `${cell.dateStr}: ${dStat?.totalBlocks} scheduled block(s) (Actuals unlock next day)`
-                                  : cell.dateStr
+                                    ? `${cell.dateStr}: All ${dStat?.totalBlocks} block(s) Actuals completed.`
+                                    : hasScheduled
+                                      ? `${cell.dateStr}: ${dStat?.totalBlocks} scheduled block(s) (Actuals unlock next day)`
+                                      : cell.dateStr
                               }
-                              className={`h-9 rounded-lg flex flex-col items-center justify-center text-[11px] transition relative cursor-pointer ${
-                                isPastPending
+                              className={`h-9 rounded-lg flex flex-col items-center justify-center text-[11px] transition relative cursor-pointer ${isPastPending
                                   ? 'bg-rose-600 hover:bg-rose-700 text-white font-black ring-2 ring-rose-300 shadow-xs'
                                   : isPastDone
-                                  ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 font-bold'
-                                  : isToday
-                                  ? 'bg-persian-100 hover:bg-persian-200 text-persian-900 border-2 border-persian-600 font-black'
-                                  : hasScheduled
-                                  ? 'bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 font-bold'
-                                  : 'hover:bg-slate-100 text-slate-700 font-semibold'
-                              } ${isSelected ? 'ring-2 ring-offset-1 ring-slate-900' : ''}`}
+                                    ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 font-bold'
+                                    : isToday
+                                      ? 'bg-persian-100 hover:bg-persian-200 text-persian-900 border-2 border-persian-600 font-black'
+                                      : hasScheduled
+                                        ? 'bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 font-bold'
+                                        : 'hover:bg-slate-100 text-slate-700 font-semibold'
+                                } ${isSelected ? 'ring-2 ring-offset-1 ring-slate-900' : ''}`}
                             >
                               <span>{cell.dayNum}</span>
                               {isPastPending && (
@@ -4393,11 +4358,10 @@ export function ProductionManagement({
                           key={d.date}
                           type="button"
                           onClick={() => selectViewingDate(d.date)}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer shadow-2xs ${
-                            active
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer shadow-2xs ${active
                               ? 'bg-rose-700 text-white ring-2 ring-rose-400'
                               : 'bg-rose-600 hover:bg-rose-700 text-white'
-                          }`}
+                            }`}
                         >
                           <Calendar className="w-3 h-3" />
                           <span>
@@ -4490,24 +4454,34 @@ export function ProductionManagement({
                       const previewSlot =
                         isRowDragOver && draggingBlock
                           ? resolveDropSlotOnMachine(
-                              draggingBlock,
-                              mac.name,
-                              dragOverStartCol ?? draggingBlock.startHour
-                            )
+                            draggingBlock,
+                            mac.name,
+                            dragOverStartCol ?? draggingBlock.startHour
+                          )
                           : null;
+                      const { laneById, laneCount } = packGanttBlockLanes(macBlocks);
+                      const previewLane = previewSlot
+                        ? (() => {
+                          const others = macBlocks.filter((b) => b.id !== draggingBlock?.id);
+                          const { laneEndHours: otherEnds } = packGanttBlockLanes(others);
+                          const idx = otherEnds.findIndex(
+                            (lastEnd) => lastEnd < previewSlot.startHour
+                          );
+                          return idx === -1 ? otherEnds.length : idx;
+                        })()
+                        : 0;
 
                       return (
                         <div
                           key={mac.id}
-                          className={`flex items-stretch transition-colors ${
-                            isRowDragOver
+                          className={`flex items-stretch transition-colors ${isRowDragOver
                               ? !hasValidOp
                                 ? 'bg-rose-50/70 ring-1 ring-inset ring-rose-400'
                                 : 'bg-persian-50/70 ring-1 ring-inset ring-persian-400'
                               : !hasValidOp
-                              ? 'bg-rose-50/20 hover:bg-rose-50/40'
-                              : 'hover:bg-slate-50/70'
-                          }`}
+                                ? 'bg-rose-50/20 hover:bg-rose-50/40'
+                                : 'hover:bg-slate-50/70'
+                            }`}
                         >
                           {/* Left Machine & Crew Column (Inline Operator & Helper Assign + Drop Target) */}
                           <div
@@ -4538,23 +4512,27 @@ export function ProductionManagement({
                                 <span className="text-[10px] font-semibold text-slate-400">
                                   ({mac.brand} • {mac.heads}H)
                                 </span>
+                                {laneCount > 1 && (
+                                  <span className="text-[9px] font-extrabold px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 border border-indigo-300">
+                                    Parallel {laneCount}x
+                                  </span>
+                                )}
                               </div>
                               <span
-                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
-                                  !hasValidOp
+                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${!hasValidOp
                                     ? 'bg-rose-100 text-rose-800 border-rose-300'
                                     : mac.status === 'Active'
-                                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                                    : mac.status === 'Setup'
-                                    ? 'bg-amber-100 text-amber-800 border-amber-300'
-                                    : 'bg-rose-100 text-rose-800 border-rose-300'
-                                }`}
+                                      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                      : mac.status === 'Setup'
+                                        ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                        : 'bg-rose-100 text-rose-800 border-rose-300'
+                                  }`}
                               >
                                 {!hasValidOp
                                   ? '⚠️ Assign Operator'
                                   : mac.status === 'Active'
-                                  ? 'Running'
-                                  : mac.status}
+                                    ? 'Running'
+                                    : mac.status}
                               </span>
                             </div>
 
@@ -4576,11 +4554,10 @@ export function ProductionManagement({
                                       ? `Assigned Operator: ${assignedOp}`
                                       : `Assign a real operator to ${mac.name} before scheduling or moving orders`
                                   }
-                                  className={`w-full rounded px-1.5 py-1 text-[10px] font-bold outline-none cursor-pointer truncate transition ${
-                                    !hasValidOp
+                                  className={`w-full rounded px-1.5 py-1 text-[10px] font-bold outline-none cursor-pointer truncate transition ${!hasValidOp
                                       ? 'bg-rose-50 border-2 border-rose-400 text-rose-800 ring-1 ring-rose-200'
                                       : 'bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-slate-800'
-                                  }`}
+                                    }`}
                                 >
                                   <option value="">⚠️ Assign Operator</option>
                                   {machineOperatorEmployees.map((emp) => {
@@ -4735,24 +4712,25 @@ export function ProductionManagement({
                               </div>
                             )}
 
-                            {/* Visual Drop Target Preview (Move Only) */}
+                            {/* Visual Drop Target Preview (Move / Run Parallel) */}
                             {previewSlot && draggingBlock && (
                               <div
                                 style={{
                                   gridColumn: `${previewSlot.startHour} / span ${previewSlot.spanHours}`,
-                                  gridRow: 1,
+                                  gridRow: previewLane + 1,
                                 }}
-                                className={`pointer-events-none z-20 rounded-lg border-2 border-dashed p-2 flex items-center justify-center text-[10px] font-extrabold uppercase tracking-wider min-h-[60px] ${
-                                  !hasValidOp || previewSlot.hasConflict
+                                className={`pointer-events-none z-20 rounded-lg border-2 border-dashed p-2 flex items-center justify-center text-[10px] font-extrabold uppercase tracking-wider min-h-[60px] ${!hasValidOp || previewSlot.hasConflict
                                     ? 'bg-rose-100/85 border-rose-500 text-rose-900'
-                                    : 'bg-persian-100/80 border-persian-500 text-persian-900'
-                                }`}
+                                    : previewSlot.isParallel
+                                      ? 'bg-indigo-100/85 border-indigo-500 text-indigo-900'
+                                      : 'bg-persian-100/80 border-persian-500 text-persian-900'
+                                  }`}
                               >
                                 {!hasValidOp
                                   ? `⚠️ Assign Operator to ${mac.name} First (Cannot Move Here)`
-                                  : previewSlot.hasConflict
-                                  ? `Slot Occupied on ${mac.name}`
-                                  : `Drop to Move → ${mac.name} (${formatBlockTimeRange(previewSlot.startHour, previewSlot.spanHours).shortText})`}
+                                  : previewSlot.isParallel
+                                    ? `Parallel Run → ${mac.name} (${formatBlockTimeRange(previewSlot.startHour, previewSlot.spanHours).shortText})`
+                                    : `Drop to Move → ${mac.name} (${formatBlockTimeRange(previewSlot.startHour, previewSlot.spanHours).shortText})`}
                               </div>
                             )}
 
@@ -4774,6 +4752,7 @@ export function ProductionManagement({
                               const isActualLockedForDay = st.date >= todayStr;
                               const isPastNeedsActual =
                                 st.date < todayStr && st.actualQty <= 0;
+                              const blockLane = laneById.get(st.id) ?? 0;
 
                               return (
                                 <div
@@ -4785,23 +4764,21 @@ export function ProductionManagement({
                                   onDragEnd={handleBlockDragEnd}
                                   style={{
                                     gridColumn: `${effStartHour} / span ${effSpanHours}`,
-                                    gridRow: 1,
+                                    gridRow: blockLane + 1,
                                   }}
                                   onClick={() => {
                                     if (suppressNextBlockClickRef.current) return;
                                     openManageBlockModal(st, 'edit');
                                   }}
-                                  className={`${
-                                    isPastNeedsActual
+                                  className={`${isPastNeedsActual
                                       ? 'bg-rose-50/95 border-rose-500 ring-2 ring-rose-300'
                                       : `${cStyle.bg} ${cStyle.border}`
-                                  } border rounded-lg px-3 py-2 shadow-2xs hover:shadow-md transition-shadow flex flex-col justify-between text-left relative group select-none overflow-hidden ${
-                                    isResizingThis
+                                    } border rounded-lg px-3 py-2 shadow-2xs hover:shadow-md transition-shadow flex flex-col justify-between text-left relative group select-none overflow-hidden ${isResizingThis
                                       ? 'ring-2 ring-persian-600 shadow-lg z-30 cursor-ew-resize'
                                       : isInlinePlan || isInlineActual
-                                      ? 'cursor-default'
-                                      : 'cursor-grab active:cursor-grabbing'
-                                  } ${isDraggingThis ? 'opacity-50 ring-2 ring-persian-500' : ''}`}
+                                        ? 'cursor-default'
+                                        : 'cursor-grab active:cursor-grabbing'
+                                    } ${isDraggingThis ? 'opacity-50 ring-2 ring-persian-500' : ''}`}
                                 >
                                   {/* Left Edge Resize Handle (Grab Bar Edge to Change Start Time & Length) */}
                                   <div
@@ -4833,18 +4810,16 @@ export function ProductionManagement({
                                     <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
                                       <GripVertical className="w-3 h-3 text-slate-400 shrink-0" />
                                       <span
-                                        className={`text-[9px] font-black uppercase tracking-wider truncate ${
-                                          isPastNeedsActual ? 'text-rose-900' : cStyle.text
-                                        }`}
+                                        className={`text-[9px] font-black uppercase tracking-wider truncate ${isPastNeedsActual ? 'text-rose-900' : cStyle.text
+                                          }`}
                                       >
                                         {st.clientName}
                                       </span>
                                       <span
-                                        className={`text-[9px] font-mono font-extrabold px-1 py-0.2 rounded border shrink-0 whitespace-nowrap ${
-                                          isResizingThis
+                                        className={`text-[9px] font-mono font-extrabold px-1 py-0.2 rounded border shrink-0 whitespace-nowrap ${isResizingThis
                                             ? 'bg-persian-800 text-white border-persian-900'
                                             : 'bg-white/85 text-slate-700 border-slate-300/80'
-                                        }`}
+                                          }`}
                                         title={`Scheduled Time: ${timeInfo.startLabel}–${timeInfo.endFinishLabel} (H${timeInfo.startCol}–H${timeInfo.endCol} • ${timeInfo.hoursCount}h)`}
                                       >
                                         {timeInfo.shortText}
@@ -5033,11 +5008,10 @@ export function ProductionManagement({
       {subTab === 'floorDisplay' && (
         <div
           ref={floorDisplayContainerRef}
-          className={`print:hidden flex flex-col gap-1 overflow-clip ${
-            isFloorFullscreen
+          className={`print:hidden flex flex-col gap-1 overflow-clip ${isFloorFullscreen
               ? 'fixed inset-0 z-[100] h-dvh w-full bg-slate-100 p-1.5'
               : 'h-[calc(100dvh-115px)] min-h-[580px] w-full'
-          }`}
+            }`}
         >
           {/* ONLY the Dark Blue Header Bar (`me head eka witharak thiyala`) */}
           <div className="shrink-0 bg-persian-800 text-white rounded-xl px-3 py-1.5 shadow-sm flex flex-wrap items-center justify-between gap-2">
@@ -5127,7 +5101,7 @@ export function ProductionManagement({
                 type="button"
                 onClick={() => {
                   if (document.fullscreenElement) {
-                    document.exitFullscreen().catch(() => {});
+                    document.exitFullscreen().catch(() => { });
                   }
                   setIsFloorFullscreen(false);
                   setSubTab('planEditor');
@@ -5181,6 +5155,8 @@ export function ProductionManagement({
                 const macPlan = macBlocks.reduce((sum, b) => sum + b.planQty, 0);
                 const macActual = macBlocks.reduce((sum, b) => sum + b.actualQty, 0);
                 const compPercent = macPlan > 0 ? Math.round((macActual / macPlan) * 100) : 0;
+                const { laneById: floorLaneById, laneCount: floorLaneCount } =
+                  packGanttBlockLanes(macBlocks);
 
                 const latestBlock = macBlocks[macBlocks.length - 1];
                 const assignedOp =
@@ -5204,24 +5180,28 @@ export function ProductionManagement({
                           <span className="font-black text-slate-800 text-xs tracking-tight truncate">
                             {mac.name}
                           </span>
+                          {floorLaneCount > 1 && (
+                            <span className="text-[8.5px] font-black px-1 py-0.2 rounded bg-indigo-100 text-indigo-800 border border-indigo-300 leading-none shrink-0">
+                              {floorLaneCount}x Parallel
+                            </span>
+                          )}
                           <span
-                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded border leading-none shrink-0 ${
-                              !hasValidOp
+                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded border leading-none shrink-0 ${!hasValidOp
                                 ? 'bg-rose-100 text-rose-800 border-rose-300'
                                 : mac.status === 'Active'
-                                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                                : mac.status === 'Setup'
-                                ? 'bg-amber-100 text-amber-800 border-amber-300'
-                                : 'bg-rose-100 text-rose-800 border-rose-300'
-                            }`}
+                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  : mac.status === 'Setup'
+                                    ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                    : 'bg-rose-100 text-rose-800 border-rose-300'
+                              }`}
                           >
                             {!hasValidOp
                               ? '⚠️ Assign Op'
                               : mac.status === 'Active'
-                              ? 'Running'
-                              : mac.status === 'Setup'
-                              ? 'Setup'
-                              : 'Idle'}
+                                ? 'Running'
+                                : mac.status === 'Setup'
+                                  ? 'Setup'
+                                  : 'Idle'}
                           </span>
                         </div>
                         <span className="text-[10px] font-mono font-semibold text-slate-500 shrink-0">
@@ -5231,8 +5211,8 @@ export function ProductionManagement({
                               compPercent >= 100
                                 ? 'text-emerald-600 font-bold'
                                 : compPercent >= 85
-                                ? 'text-amber-600 font-bold'
-                                : 'text-rose-500 font-bold'
+                                  ? 'text-amber-600 font-bold'
+                                  : 'text-rose-500 font-bold'
                             }
                           >
                             {compPercent}%
@@ -5268,13 +5248,12 @@ export function ProductionManagement({
 
                         <div className="w-12 bg-slate-100 h-1 rounded-full overflow-hidden border border-slate-200 shrink-0">
                           <div
-                            className={`${
-                              compPercent >= 100
+                            className={`${compPercent >= 100
                                 ? 'bg-emerald-500'
                                 : compPercent >= 85
-                                ? 'bg-amber-500'
-                                : 'bg-rose-500'
-                            } h-full rounded-full`}
+                                  ? 'bg-amber-500'
+                                  : 'bg-rose-500'
+                              } h-full rounded-full`}
                             style={{ width: `${Math.min(compPercent, 100)}%` }}
                           />
                         </div>
@@ -5282,7 +5261,10 @@ export function ProductionManagement({
                     </div>
 
                     {/* Compact Right Side 11-Hour Timeline Grid Track */}
-                    <div className="flex-1 grid grid-cols-11 relative matrix-grid px-1 py-0.5 gap-1 items-stretch min-h-0 min-w-0">
+                    <div
+                      className="flex-1 grid grid-cols-11 relative matrix-grid px-1 py-0.5 gap-1 items-stretch min-h-0 min-w-0"
+                      style={{ gridAutoRows: 'minmax(0, 1fr)' }}
+                    >
                       {macBlocks.map((st) => {
                         const cStyle = getCompanyColor(st.clientName);
                         const pct =
@@ -5291,15 +5273,16 @@ export function ProductionManagement({
                           pct >= 100
                             ? 'glow-target-met'
                             : pct >= 85
-                            ? 'glow-target-near'
-                            : 'glow-target-behind';
+                              ? 'glow-target-near'
+                              : 'glow-target-behind';
+                        const floorLane = floorLaneById.get(st.id) ?? 0;
 
                         return (
                           <div
                             key={st.id}
                             style={{
                               gridColumn: `${st.startHour} / span ${st.spanHours}`,
-                              gridRow: 1,
+                              gridRow: floorLane + 1,
                             }}
                             className={`${cStyle.bg} ${cStyle.border} ${performanceGlow} border rounded-lg px-2 py-0.5 shadow-2xs flex flex-col justify-center gap-0.5 relative min-w-0 overflow-clip leading-tight`}
                           >
@@ -5555,21 +5538,20 @@ export function ProductionManagement({
 
                   <div className="flex flex-wrap items-center gap-2">
                     <span
-                      className={`px-3 py-1 rounded-full text-xs font-extrabold border ${
-                        sizeBreakdownTotal === styleQty
+                      className={`px-3 py-1 rounded-full text-xs font-extrabold border ${sizeBreakdownTotal === styleQty
                           ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
                           : sizeBreakdownTotal < styleQty
-                          ? 'bg-amber-50 text-amber-800 border-amber-300'
-                          : 'bg-rose-50 text-rose-800 border-rose-300'
-                      }`}
+                            ? 'bg-amber-50 text-amber-800 border-amber-300'
+                            : 'bg-rose-50 text-rose-800 border-rose-300'
+                        }`}
                     >
                       Size Total: {sizeBreakdownTotal.toLocaleString()} / {styleQty.toLocaleString()}{' '}
                       Pcs{' '}
                       {sizeBreakdownTotal === styleQty
                         ? '✓ Matched'
                         : sizeBreakdownTotal < styleQty
-                        ? `(${(styleQty - sizeBreakdownTotal).toLocaleString()} Pcs Adui / Short)`
-                        : `(${(sizeBreakdownTotal - styleQty).toLocaleString()} Pcs Over)`}
+                          ? `(${(styleQty - sizeBreakdownTotal).toLocaleString()} Pcs Adui / Short)`
+                          : `(${(sizeBreakdownTotal - styleQty).toLocaleString()} Pcs Over)`}
                     </span>
 
                     {sizeBreakdownTotal !== styleQty && (
@@ -5591,11 +5573,10 @@ export function ProductionManagement({
                           ? `Total Order Qty (${styleQty.toLocaleString()} Pcs) is already 100% allocated`
                           : 'Add another garment size'
                       }
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors inline-flex items-center gap-1 ${
-                        sizeBreakdownTotal >= styleQty
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors inline-flex items-center gap-1 ${sizeBreakdownTotal >= styleQty
                           ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                           : 'bg-persian-50 text-persian-700 border border-persian-200 hover:bg-persian-100 cursor-pointer'
-                      }`}
+                        }`}
                     >
                       <Plus className="w-3.5 h-3.5" /> Add Size
                     </button>
@@ -5747,10 +5728,30 @@ export function ProductionManagement({
                     <h5 className="text-[11px] font-black uppercase tracking-wider text-persian-900">
                       Style Thread Cones Summary (Per Color &amp; Shade # — All Parts)
                     </h5>
-                    <span className="text-[10px] font-semibold text-slate-500">
-                      {styleThreadSummary.length}{' '}
-                      {styleThreadSummary.length === 1 ? 'Thread Color' : 'Thread Colors'}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10px] font-semibold text-slate-500">
+                        {styleThreadSummary.length}{' '}
+                        {styleThreadSummary.length === 1 ? 'Thread Color' : 'Thread Colors'}
+                      </span>
+                      {styleThreadSummary.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setThreadPoSource({
+                              styleCode: styleCode.trim(),
+                              styleName: styleName.trim() || 'Draft Style',
+                              company: styleCompany.trim(),
+                              parts: draftParts,
+                            })
+                          }
+                          className="bg-persian-800 hover:bg-persian-700 text-white px-3 py-1.5 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+                          title="Generate Official Thread Purchase Order (Print / Word / Excel)"
+                        >
+                          <FileSpreadsheet className="w-3.5 h-3.5 text-amber-300" />
+                          <span>Generate Purchase Order (Print / Download)</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {styleThreadSummary.length === 0 ? (
                     <p className="text-xs text-slate-500">
@@ -5760,7 +5761,7 @@ export function ProductionManagement({
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
                       {styleThreadSummary.map((item, idx) => (
                         <div
-                          key={`${item.color}-${item.shade}-${item.brand}-${idx}`}
+                          key={`${item.color}-${item.shade}-${item.brand}-${item.cLen}-${idx}`}
                           className="bg-white border border-slate-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2 shadow-2xs"
                         >
                           <div className="min-w-0">
@@ -5773,7 +5774,7 @@ export function ProductionManagement({
                               </span>
                             </div>
                             <div className="text-[10px] text-slate-500 font-semibold mt-0.5">
-                              {item.brand}
+                              {item.brand} • {item.cLen}m
                               {item.partCount > 1 ? ` • ${item.partCount} parts` : ''}
                             </div>
                           </div>
@@ -5801,11 +5802,10 @@ export function ProductionManagement({
                         <div className="flex-1 min-w-[200px]">
                           <div className="flex items-center gap-1.5 mb-1">
                             <span
-                              className={`px-1.5 py-0.2 rounded text-[9px] font-black uppercase ${
-                                pIdx === 0
+                              className={`px-1.5 py-0.2 rounded text-[9px] font-black uppercase ${pIdx === 0
                                   ? 'bg-persian-800 text-white'
                                   : 'bg-slate-200 text-slate-700'
-                              }`}
+                                }`}
                             >
                               Part {pIdx + 1}
                               {pIdx === 0 ? ' (Source)' : ''}
@@ -6161,13 +6161,12 @@ export function ProductionManagement({
                                     <span
                                       key={sm.size}
                                       title={`Size ${sm.size} — Order: ${sm.orderQty} | Done: ${sm.doneQty} (System: ${sm.systemDoneQty} + Admin: ${sm.manualDoneQty}) | Remaining: ${sm.remainingQty}`}
-                                      className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${
-                                        sm.isSizeDone
+                                      className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-0.5 ${sm.isSizeDone
                                           ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
                                           : sm.doneQty > 0 || (isMultiPart && sm.startedDoneQty > 0)
-                                          ? 'bg-amber-50 text-amber-900 border-amber-200'
-                                          : 'bg-persian-50 text-persian-800 border-persian-200'
-                                      }`}
+                                            ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                            : 'bg-persian-50 text-persian-800 border-persian-200'
+                                        }`}
                                     >
                                       <span>
                                         {sm.size}:{' '}
@@ -6244,6 +6243,21 @@ export function ProductionManagement({
                                 title="Mark this style as Done and move to Done Styles tab"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Mark Done
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setThreadPoSource({
+                                    styleCode: s.code,
+                                    styleName: s.name,
+                                    company: s.company,
+                                    parts: s.parts,
+                                  })
+                                }
+                                className="bg-persian-50 hover:bg-persian-100 text-persian-800 border border-persian-200 px-2.5 py-1 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                                title="Generate Thread Purchase Order Sheet (Print / Download Word & Excel)"
+                              >
+                                <FileSpreadsheet className="w-3.5 h-3.5 text-persian-700" /> Thread PO
                               </button>
                               <button
                                 type="button"
@@ -6583,6 +6597,21 @@ export function ProductionManagement({
                                   Done
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setThreadPoSource({
+                                    styleCode: s.code,
+                                    styleName: s.name,
+                                    company: s.company,
+                                    parts: s.parts,
+                                  })
+                                }
+                                className="bg-persian-50 hover:bg-persian-100 text-persian-800 border border-persian-200 px-2.5 py-1 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                                title="Generate Thread Purchase Order Sheet (Print / Download Word & Excel)"
+                              >
+                                <FileSpreadsheet className="w-3.5 h-3.5 text-persian-700" /> Thread PO
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => handleOpenStrikeOff(s.id)}
@@ -7397,13 +7426,12 @@ export function ProductionManagement({
                         </td>
                         <td className="p-4">
                           <span
-                            className={`px-2.5 py-1 rounded-md text-[10px] font-bold ${
-                              m.status === 'Active'
+                            className={`px-2.5 py-1 rounded-md text-[10px] font-bold ${m.status === 'Active'
                                 ? 'text-emerald-700 bg-emerald-50'
                                 : m.status === 'Setup'
-                                ? 'text-amber-700 bg-amber-50'
-                                : 'text-rose-700 bg-rose-50'
-                            }`}
+                                  ? 'text-amber-700 bg-amber-50'
+                                  : 'text-rose-700 bg-rose-50'
+                              }`}
                           >
                             {m.status}
                           </span>
@@ -7570,9 +7598,8 @@ export function ProductionManagement({
                     <>
                       <label
                         htmlFor={`${uid}-modal-actual`}
-                        className={`block text-[10px] font-bold mb-1 ${
-                          Number(modalActualQtyInput) <= 0 ? 'text-rose-700' : 'text-emerald-800'
-                        }`}
+                        className={`block text-[10px] font-bold mb-1 ${Number(modalActualQtyInput) <= 0 ? 'text-rose-700' : 'text-emerald-800'
+                          }`}
                       >
                         {Number(modalActualQtyInput) <= 0
                           ? 'Actual Done Qty (Fill Now!) *'
@@ -7588,11 +7615,10 @@ export function ProductionManagement({
                         onFocus={(e) => e.currentTarget.select()}
                         onChange={(e) => setModalActualQtyInput(e.target.value)}
                         required
-                        className={`w-full rounded-lg p-2 text-xs font-extrabold font-mono outline-none ${
-                          Number(modalActualQtyInput) <= 0
+                        className={`w-full rounded-lg p-2 text-xs font-extrabold font-mono outline-none ${Number(modalActualQtyInput) <= 0
                             ? 'bg-rose-50 border-2 border-rose-500 text-rose-900 ring-2 ring-rose-200 focus:border-rose-600'
                             : 'bg-emerald-50 border border-emerald-300 text-emerald-800 focus:border-emerald-500'
-                        }`}
+                          }`}
                       />
                     </>
                   )}
@@ -7672,19 +7698,18 @@ export function ProductionManagement({
                         const pm =
                           sMetric?.isMultiPart && modalPartName
                             ? sMetric.partMetrics.find(
-                                (p) =>
-                                  p.partName.trim().toLowerCase() ===
-                                  modalPartName.trim().toLowerCase()
-                              )
+                              (p) =>
+                                p.partName.trim().toLowerCase() ===
+                                modalPartName.trim().toLowerCase()
+                            )
                             : undefined;
                         const partSz = pm?.bySize.get(sz.size.trim().toUpperCase());
                         let labelText = `${sz.size} (${sz.qty.toLocaleString()} Pcs)`;
                         if (sMetric?.isMultiPart && partSz) {
                           labelText =
                             partSz.doneQty > 0
-                              ? `${sz.size} (${modalPartName}: ${partSz.doneQty}/${sz.qty}${
-                                  partSz.doneQty >= sz.qty ? ' ✓' : ` • Rem ${partSz.remainingQty}`
-                                } | Sets: ${sm?.doneQty || 0}/${sz.qty})`
+                              ? `${sz.size} (${modalPartName}: ${partSz.doneQty}/${sz.qty}${partSz.doneQty >= sz.qty ? ' ✓' : ` • Rem ${partSz.remainingQty}`
+                              } | Sets: ${sm?.doneQty || 0}/${sz.qty})`
                               : `${sz.size} (${modalPartName}: 0/${sz.qty} • Sets: ${sm?.doneQty || 0}/${sz.qty})`;
                         } else if (sm && sm.doneQty > 0) {
                           labelText = sm.isSizeDone
@@ -7732,9 +7757,8 @@ export function ProductionManagement({
                 <div>
                   <label
                     htmlFor={`${uid}-modal-operator`}
-                    className={`block text-[10px] font-bold mb-1 ${
-                      !modalOperator ? 'text-rose-700' : 'text-slate-600'
-                    }`}
+                    className={`block text-[10px] font-bold mb-1 ${!modalOperator ? 'text-rose-700' : 'text-slate-600'
+                      }`}
                   >
                     Operator (Staff) *
                   </label>
@@ -7743,11 +7767,10 @@ export function ProductionManagement({
                     value={modalOperator}
                     onChange={(e) => setModalOperator(e.target.value)}
                     required
-                    className={`w-full rounded-lg p-2 text-xs font-bold outline-none ${
-                      !modalOperator
+                    className={`w-full rounded-lg p-2 text-xs font-bold outline-none ${!modalOperator
                         ? 'bg-rose-50 border-2 border-rose-400 text-rose-800'
                         : 'bg-slate-50 border border-slate-300 text-slate-800'
-                    }`}
+                      }`}
                   >
                     <option value="">-- ⚠️ Assign Operator --</option>
                     {machineOperatorEmployees.map((emp) => {
@@ -7768,8 +7791,8 @@ export function ProductionManagement({
                           {usedInOtherMachine
                             ? ` (In ${usedInOtherMachine.name})`
                             : isSameAsHelper
-                            ? ' (Helper)'
-                            : ''}
+                              ? ' (Helper)'
+                              : ''}
                         </option>
                       );
                     })}
@@ -7807,8 +7830,8 @@ export function ProductionManagement({
                           {usedInOtherMachine
                             ? ` (In ${usedInOtherMachine.name})`
                             : isSameAsOperator
-                            ? ' (Operator)'
-                            : ''}
+                              ? ' (Operator)'
+                              : ''}
                         </option>
                       );
                     })}
@@ -8056,11 +8079,10 @@ export function ProductionManagement({
                           return (
                             <div
                               key={row.size}
-                              className={`rounded-xl border p-3 transition-colors ${
-                                row.liveIsDone
+                              className={`rounded-xl border p-3 transition-colors ${row.liveIsDone
                                   ? 'bg-emerald-50/40 border-emerald-300'
                                   : 'bg-slate-50/70 border-slate-200'
-                              }`}
+                                }`}
                             >
                               <div className="grid grid-cols-2 sm:grid-cols-12 gap-2.5 items-end">
                                 <div className="col-span-2 sm:col-span-3">
@@ -8133,9 +8155,8 @@ export function ProductionManagement({
                                       Remaining
                                     </span>
                                     <span
-                                      className={`text-xs font-black ${
-                                        row.liveRem === 0 ? 'text-emerald-700' : 'text-indigo-700'
-                                      }`}
+                                      className={`text-xs font-black ${row.liveRem === 0 ? 'text-emerald-700' : 'text-indigo-700'
+                                        }`}
                                     >
                                       {row.liveRem.toLocaleString()} Pcs
                                     </span>
@@ -8208,6 +8229,13 @@ export function ProductionManagement({
             );
           })()}
       </dialog>
+
+      {threadPoSource && (
+        <ThreadPurchaseOrderModal
+          source={threadPoSource}
+          onClose={() => setThreadPoSource(null)}
+        />
+      )}
     </div>
   );
 }
