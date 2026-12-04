@@ -15,6 +15,12 @@ export interface BillingCustomer {
   shippingAddress: string;
   notes: string;
   source?: 'ERP_COMPANY' | 'CUSTOM';
+  isTaxCustomer?: boolean;
+  taxTin?: string;
+  taxLegalName?: string;
+  taxAddress?: string;
+  taxPhone?: string;
+  defaultVatRate?: number;
 }
 
 export interface BillingCatalogItem {
@@ -64,6 +70,15 @@ export interface BillingQuote {
   customerTaxNo?: string;
   supplierTaxNo?: string;
   isTaxInvoice?: boolean;
+  dateOfSupply?: string;
+  placeOfSupply?: string;
+  exchangeRateLkr?: number;
+  vatRate?: number;
+  amountInWords?: string;
+  supplierLegalName?: string;
+  supplierAddress?: string;
+  supplierPhone?: string;
+  usdBankDetails?: string;
   quoteDate: string;
   expiryDate: string;
   salesperson: string;
@@ -114,6 +129,15 @@ export interface BillingInvoice {
   customerTaxNo?: string;
   supplierTaxNo?: string;
   isTaxInvoice?: boolean;
+  dateOfSupply?: string;
+  placeOfSupply?: string;
+  exchangeRateLkr?: number;
+  vatRate?: number;
+  amountInWords?: string;
+  supplierLegalName?: string;
+  supplierAddress?: string;
+  supplierPhone?: string;
+  usdBankDetails?: string;
   invoiceDate: string;
   paymentTerms: string;
   dueDate: string;
@@ -215,6 +239,19 @@ function extractInvoicePaymentMeta(raw: unknown): {
   paymentMethod?: string;
   paymentReference?: string;
   paymentHistory: BillingPaymentRecord[];
+  isTaxInvoice?: boolean;
+  customerTaxNo?: string;
+  supplierTaxNo?: string;
+  taxTotal?: number;
+  dateOfSupply?: string;
+  placeOfSupply?: string;
+  exchangeRateLkr?: number;
+  vatRate?: number;
+  amountInWords?: string;
+  supplierLegalName?: string;
+  supplierAddress?: string;
+  supplierPhone?: string;
+  usdBankDetails?: string;
 } {
   if (!Array.isArray(raw)) return { paymentHistory: [] };
   const metaRow = raw.find((item) => {
@@ -254,6 +291,19 @@ function extractInvoicePaymentMeta(raw: unknown): {
     paymentMethod: metaRow.paymentMethod ? String(metaRow.paymentMethod) : undefined,
     paymentReference: metaRow.paymentReference ? String(metaRow.paymentReference) : undefined,
     paymentHistory,
+    isTaxInvoice: typeof metaRow.isTaxInvoice === 'boolean' ? metaRow.isTaxInvoice : undefined,
+    customerTaxNo: metaRow.customerTaxNo ? String(metaRow.customerTaxNo) : undefined,
+    supplierTaxNo: metaRow.supplierTaxNo ? String(metaRow.supplierTaxNo) : undefined,
+    taxTotal: Number.isFinite(Number(metaRow.taxTotal)) ? Number(metaRow.taxTotal) : undefined,
+    dateOfSupply: metaRow.dateOfSupply ? String(metaRow.dateOfSupply) : undefined,
+    placeOfSupply: metaRow.placeOfSupply ? String(metaRow.placeOfSupply) : undefined,
+    exchangeRateLkr: Number(metaRow.exchangeRateLkr) > 0 ? Number(metaRow.exchangeRateLkr) : undefined,
+    vatRate: Number.isFinite(Number(metaRow.vatRate)) ? Number(metaRow.vatRate) : undefined,
+    amountInWords: metaRow.amountInWords ? String(metaRow.amountInWords) : undefined,
+    supplierLegalName: metaRow.supplierLegalName ? String(metaRow.supplierLegalName) : undefined,
+    supplierAddress: metaRow.supplierAddress ? String(metaRow.supplierAddress) : undefined,
+    supplierPhone: metaRow.supplierPhone ? String(metaRow.supplierPhone) : undefined,
+    usdBankDetails: metaRow.usdBankDetails ? String(metaRow.usdBankDetails) : undefined,
   };
 }
 
@@ -388,17 +438,28 @@ export async function fetchBillingBundleAction(): Promise<{
       success: true,
       data: {
         cloudReady: true,
-        customers: customClientRows.map((c) => ({
-          id: String(c.id),
-          customerName: String(c.contact_person || c.name || ''),
-          companyName: String(c.name || ''),
-          email: String(c.email || ''),
-          phone: String(c.phone || ''),
-          billingAddress: String(c.billing_address || ''),
-          shippingAddress: String(c.shipping_address || ''),
-          notes: String(c.notes || ''),
-          source: 'CUSTOM',
-        })),
+        customers: customClientRows.map((c) => {
+          const tin = String(c.tax_tin || c.tax_no || '').trim();
+          return {
+            id: String(c.id),
+            customerName: String(c.contact_person || c.name || ''),
+            companyName: String(c.name || ''),
+            email: String(c.email || ''),
+            phone: String(c.phone || ''),
+            billingAddress: String(c.billing_address || ''),
+            shippingAddress: String(c.shipping_address || ''),
+            notes: String(c.notes || ''),
+            source: 'CUSTOM',
+            isTaxCustomer: typeof c.is_tax_customer === 'boolean' ? c.is_tax_customer : Boolean(tin),
+            taxTin: tin || undefined,
+            taxLegalName: c.tax_legal_name ? String(c.tax_legal_name) : undefined,
+            taxAddress: c.tax_address ? String(c.tax_address) : undefined,
+            taxPhone: c.tax_phone ? String(c.tax_phone) : undefined,
+            defaultVatRate: Number.isFinite(Number(c.default_vat_rate))
+              ? Number(c.default_vat_rate)
+              : undefined,
+          };
+        }),
         items: (itemRes.data || []).map((i) => ({
           id: String(i.id),
           name: String(i.name || ''),
@@ -413,9 +474,10 @@ export async function fetchBillingBundleAction(): Promise<{
         })),
         quotes: (quoteRes.data || []).map((q) => {
           const parsedLines = parseLineItems(q.line_items);
+          const qMeta = extractInvoicePaymentMeta(q.line_items);
           const qCur = (['LKR', 'USD', 'EUR', 'GBP'].includes(String(q.currency || ''))
             ? String(q.currency)
-            : parsedLines[0]?.currency || 'LKR') as BillingCurrency;
+            : qMeta.currency || parsedLines[0]?.currency || 'LKR') as BillingCurrency;
           return {
             id: String(q.id),
             quoteNumber: String(q.quote_number || ''),
@@ -424,6 +486,19 @@ export async function fetchBillingBundleAction(): Promise<{
             customerName: String(q.customer_name || ''),
             companyName: String(q.company_name || ''),
             billingAddress: String(q.billing_address || ''),
+            isTaxInvoice: Boolean(qMeta.isTaxInvoice),
+            customerTaxNo: qMeta.customerTaxNo,
+            supplierTaxNo: qMeta.supplierTaxNo,
+            dateOfSupply: qMeta.dateOfSupply,
+            placeOfSupply: qMeta.placeOfSupply,
+            exchangeRateLkr: qMeta.exchangeRateLkr,
+            vatRate: qMeta.vatRate,
+            amountInWords: qMeta.amountInWords,
+            supplierLegalName: qMeta.supplierLegalName,
+            supplierAddress: qMeta.supplierAddress,
+            supplierPhone: qMeta.supplierPhone,
+            usdBankDetails: qMeta.usdBankDetails,
+            taxTotal: qMeta.taxTotal,
             quoteDate: String(q.quote_date || ''),
             expiryDate: String(q.expiry_date || ''),
             salesperson: String(q.salesperson || ''),
@@ -462,9 +537,29 @@ export async function fetchBillingBundleAction(): Promise<{
             companyName: String(inv.company_name || ''),
             billingAddress: String(inv.billing_address || ''),
             shippingAddress: String(inv.shipping_address || ''),
-            isTaxInvoice: Boolean(inv.is_tax_invoice),
-            customerTaxNo: inv.customer_tax_no ? String(inv.customer_tax_no) : undefined,
-            supplierTaxNo: inv.supplier_tax_no ? String(inv.supplier_tax_no) : undefined,
+            isTaxInvoice: Boolean(inv.is_tax_invoice ?? payMeta.isTaxInvoice),
+            customerTaxNo: inv.customer_tax_no
+              ? String(inv.customer_tax_no)
+              : payMeta.customerTaxNo,
+            supplierTaxNo: inv.supplier_tax_no
+              ? String(inv.supplier_tax_no)
+              : payMeta.supplierTaxNo,
+            dateOfSupply: inv.date_of_supply ? String(inv.date_of_supply) : payMeta.dateOfSupply,
+            placeOfSupply: inv.place_of_supply ? String(inv.place_of_supply) : payMeta.placeOfSupply,
+            exchangeRateLkr:
+              Number(inv.exchange_rate_lkr) > 0
+                ? Number(inv.exchange_rate_lkr)
+                : payMeta.exchangeRateLkr,
+            vatRate:
+              inv.vat_rate !== null && inv.vat_rate !== undefined
+                ? Number(inv.vat_rate)
+                : payMeta.vatRate,
+            amountInWords: inv.amount_in_words ? String(inv.amount_in_words) : payMeta.amountInWords,
+            supplierLegalName: payMeta.supplierLegalName,
+            supplierAddress: payMeta.supplierAddress,
+            supplierPhone: payMeta.supplierPhone,
+            usdBankDetails: payMeta.usdBankDetails,
+            taxTotal: payMeta.taxTotal,
             invoiceDate: String(inv.invoice_date || ''),
             paymentTerms: String(inv.payment_terms || 'Due On Receipt'),
             dueDate: String(inv.due_date || ''),
@@ -504,46 +599,61 @@ export async function fetchBillingBundleAction(): Promise<{
 }
 
 export async function saveBillingCustomerAction(
-  input: Omit<BillingCustomer, 'id' | 'source'>
+  input: Omit<BillingCustomer, 'id' | 'source'> & { id?: string }
 ): Promise<{ success: boolean; data?: BillingCustomer; error?: string }> {
   const auth = await ensureBillingSession();
   if (!auth.ok) return { success: false, error: auth.error };
 
   const companyOrName = (input.companyName || input.customerName || '').trim();
   const contactName = (input.customerName || input.companyName || '').trim();
+  const existingId =
+    input.id &&
+    !input.id.startsWith('erp-comp-') &&
+    !input.id.startsWith('local-') &&
+    !input.id.startsWith('cloud-')
+      ? input.id
+      : undefined;
 
-  const { data, error } = await supabaseAdmin
-    .from('clients')
-    .insert({
-      name: companyOrName,
-      contact_person: contactName,
-      email: input.email || '',
-      phone: input.phone || '',
-      billing_address: input.billingAddress || '',
-      shipping_address: input.shippingAddress || '',
-      notes: input.notes || '',
-      customer_type: 'BILLING_CUSTOMER',
-      color_scheme: 'indigo',
-      is_active: true,
-    })
-    .select('*')
-    .single();
+  const rowValues = {
+    name: companyOrName,
+    contact_person: contactName,
+    email: input.email || '',
+    phone: input.phone || '',
+    billing_address: input.billingAddress || '',
+    shipping_address: input.shippingAddress || '',
+    tax_no: input.isTaxCustomer ? input.taxTin || '' : '',
+    notes: input.notes || '',
+    customer_type: 'BILLING_CUSTOMER',
+    color_scheme: 'indigo',
+    is_active: true,
+  };
+
+  const query = existingId
+    ? supabaseAdmin.from('clients').update(rowValues).eq('id', existingId).select('*').single()
+    : supabaseAdmin.from('clients').insert(rowValues).select('*').single();
+
+  const { data, error } = await query;
 
   if (error) {
     if (isMissingTableError(error) || String(error.message || '').includes('billing_address')) {
-      const created: BillingCustomer = {
+      const targetId = input.id || `cloud-cust-${Date.now()}`;
+      const savedLocal: BillingCustomer = {
         ...input,
-        id: `cloud-cust-${Date.now()}`,
+        id: targetId,
         source: 'CUSTOM',
       };
       const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
       if (store.cloudReady) {
+        const list = store.data.customers || [];
+        const exists = list.some((c) => c.id === targetId);
         await writeCloudLedger(BILLING_CLOUD_KEY, {
           ...store.data,
-          customers: [created, ...(store.data.customers || [])],
+          customers: exists
+            ? list.map((c) => (c.id === targetId ? savedLocal : c))
+            : [savedLocal, ...list],
         });
       }
-      return { success: true, data: created };
+      return { success: true, data: savedLocal };
     }
     return { success: false, error: formatSupabaseError(error) };
   }
@@ -560,6 +670,12 @@ export async function saveBillingCustomerAction(
       shippingAddress: String(data.shipping_address || ''),
       notes: String(data.notes || ''),
       source: 'CUSTOM',
+      isTaxCustomer: Boolean(input.isTaxCustomer),
+      taxTin: input.isTaxCustomer ? input.taxTin || '' : undefined,
+      taxLegalName: input.isTaxCustomer ? input.taxLegalName || '' : undefined,
+      taxAddress: input.isTaxCustomer ? input.taxAddress || '' : undefined,
+      taxPhone: input.isTaxCustomer ? input.taxPhone || '' : undefined,
+      defaultVatRate: input.isTaxCustomer ? input.defaultVatRate ?? 18 : 0,
     },
   };
 }
@@ -623,6 +739,28 @@ export async function saveBillingQuoteAction(
   const auth = await ensureBillingSession();
   if (!auth.ok) return { success: false, error: auth.error };
 
+  const persistedQuoteLines: unknown[] = [
+    ...input.lineItems,
+    {
+      __dinushaPaymentMeta: true,
+      currency: input.currency || input.lineItems[0]?.currency || 'LKR',
+      paymentHistory: [],
+      isTaxInvoice: Boolean(input.isTaxInvoice),
+      customerTaxNo: input.customerTaxNo || '',
+      supplierTaxNo: input.supplierTaxNo || '',
+      taxTotal: input.taxTotal,
+      dateOfSupply: input.dateOfSupply || '',
+      placeOfSupply: input.placeOfSupply || '',
+      exchangeRateLkr: input.exchangeRateLkr,
+      vatRate: input.vatRate,
+      amountInWords: input.amountInWords || '',
+      supplierLegalName: input.supplierLegalName || '',
+      supplierAddress: input.supplierAddress || '',
+      supplierPhone: input.supplierPhone || '',
+      usdBankDetails: input.usdBankDetails || '',
+    },
+  ];
+
   const rowPayload = {
     client_id: resolveClientUuid(input.customerId),
     quote_number: input.quoteNumber,
@@ -637,7 +775,7 @@ export async function saveBillingQuoteAction(
     salesperson: input.salesperson,
     subject: input.subject,
     status: input.status,
-    line_items: input.lineItems,
+    line_items: persistedQuoteLines,
     sub_total: input.subTotal,
     discount_value: input.discountValue,
     discount_type: input.discountType,
@@ -756,6 +894,19 @@ export async function saveBillingInvoiceAction(
       paymentMethod: input.paymentMethod || '',
       paymentReference: input.paymentReference || '',
       paymentHistory: input.paymentHistory || [],
+      isTaxInvoice: Boolean(input.isTaxInvoice),
+      customerTaxNo: input.customerTaxNo || '',
+      supplierTaxNo: input.supplierTaxNo || '',
+      taxTotal: input.taxTotal,
+      dateOfSupply: input.dateOfSupply || '',
+      placeOfSupply: input.placeOfSupply || '',
+      exchangeRateLkr: input.exchangeRateLkr,
+      vatRate: input.vatRate,
+      amountInWords: input.amountInWords || '',
+      supplierLegalName: input.supplierLegalName || '',
+      supplierAddress: input.supplierAddress || '',
+      supplierPhone: input.supplierPhone || '',
+      usdBankDetails: input.usdBankDetails || '',
     },
   ];
 

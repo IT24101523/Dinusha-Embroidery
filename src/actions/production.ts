@@ -15,6 +15,12 @@ export interface ClientCompanyEntity {
   address?: string;
   colorScheme: string;
   isActive: boolean;
+  isTaxCustomer?: boolean;
+  taxTin?: string;
+  taxLegalName?: string;
+  taxAddress?: string;
+  taxPhone?: string;
+  defaultVatRate?: number;
 }
 
 export type EmbroideryTypeOption = 'Normal' | 'Chenille' | 'Sequence';
@@ -110,6 +116,7 @@ function mapCompany(row: Record<string, unknown>, idx = 0): ClientCompanyEntity 
     ? rawContact.split(' ||| ')
     : [rawContact, ''];
   const address = String(row.billing_address || row.address || packedAddress || '').trim();
+  const taxTin = String(row.tax_tin || row.tax_no || '').trim();
   return {
     id: String(row.id),
     name: String(row.name || ''),
@@ -119,6 +126,14 @@ function mapCompany(row: Record<string, unknown>, idx = 0): ClientCompanyEntity 
     address,
     colorScheme: String(row.color_scheme || COLOR_SCHEMES[idx % COLOR_SCHEMES.length]),
     isActive: row.is_active !== false,
+    isTaxCustomer: typeof row.is_tax_customer === 'boolean' ? row.is_tax_customer : Boolean(taxTin),
+    taxTin: taxTin || undefined,
+    taxLegalName: row.tax_legal_name ? String(row.tax_legal_name) : undefined,
+    taxAddress: row.tax_address ? String(row.tax_address) : undefined,
+    taxPhone: row.tax_phone ? String(row.tax_phone) : undefined,
+    defaultVatRate: Number.isFinite(Number(row.default_vat_rate))
+      ? Number(row.default_vat_rate)
+      : undefined,
   };
 }
 
@@ -319,6 +334,12 @@ export async function saveCompanyAction(
     phone: string;
     address?: string;
     colorScheme?: string;
+    isTaxCustomer?: boolean;
+    taxTin?: string;
+    taxLegalName?: string;
+    taxAddress?: string;
+    taxPhone?: string;
+    defaultVatRate?: number;
   },
   id?: string
 ): Promise<{ success: boolean; company?: ClientCompanyEntity; error?: string }> {
@@ -328,6 +349,7 @@ export async function saveCompanyAction(
     const email = payload.email.trim();
     const phone = payload.phone.trim();
     const address = (payload.address || '').trim();
+    const cleanTaxTin = payload.isTaxCustomer ? String(payload.taxTin || '').trim() : '';
 
     if (name.length < 2 || name.length > 120) {
       return { success: false, error: 'Company name must be between 2 and 120 characters.' };
@@ -340,6 +362,7 @@ export async function saveCompanyAction(
       name,
       contact_person: contactPerson,
       billing_address: address,
+      tax_no: cleanTaxTin,
       email,
       phone,
       color_scheme: payload.colorScheme || 'indigo',

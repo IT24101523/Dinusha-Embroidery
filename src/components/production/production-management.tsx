@@ -46,6 +46,16 @@ import {
   THREAD_WASTAGE_MULTIPLIER,
 } from './thread-purchase-order-modal';
 import {
+  fetchTaxComplianceAction,
+  saveCustomerTaxProfileAction,
+} from '@/actions/tax-compliance';
+import {
+  CustomerTaxProfile,
+  isValidTin9,
+  normalizeCustomerTaxKey,
+  normalizeTin9,
+} from '@/lib/tax-invoice-utils';
+import {
   CalendarClock,
   Monitor,
   Shirt,
@@ -565,6 +575,45 @@ export function ProductionManagement({
   const [compPhone, setCompPhone] = useState('');
   const [compAddress, setCompAddress] = useState('');
   const [compColor, setCompColor] = useState('indigo');
+  const [compIsTaxCustomer, setCompIsTaxCustomer] = useState(false);
+  const [compTaxTin, setCompTaxTin] = useState('');
+  const [compTaxLegalName, setCompTaxLegalName] = useState('');
+  const [compTaxAddress, setCompTaxAddress] = useState('');
+  const [compTaxPhone, setCompTaxPhone] = useState('');
+  const [customerTaxProfilesMap, setCustomerTaxProfilesMap] = useState<
+    Record<string, CustomerTaxProfile>
+  >({});
+
+  useEffect(() => {
+    let active = true;
+    fetchTaxComplianceAction()
+      .then((res) => {
+        if (!active || !res.success) return;
+        setCustomerTaxProfilesMap(res.data.customerProfiles || {});
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const getCompanyTaxProfile = (c: ClientCompanyEntity): CustomerTaxProfile | null => {
+    const byId = customerTaxProfilesMap[normalizeCustomerTaxKey(c.id)];
+    const byName = customerTaxProfilesMap[normalizeCustomerTaxKey(c.name)];
+    const found = byId || byName;
+    if (found) return found;
+    if (c.isTaxCustomer || c.taxTin) {
+      return {
+        isTaxCustomer: Boolean(c.isTaxCustomer || c.taxTin),
+        taxTin: normalizeTin9(c.taxTin),
+        taxLegalName: c.taxLegalName || c.name,
+        taxAddress: c.taxAddress || c.address || '',
+        taxPhone: c.taxPhone || c.phone || '',
+        defaultVatRate: c.defaultVatRate ?? 18,
+      };
+    }
+    return null;
+  };
 
   const resetCompanyForm = () => {
     setEditingCompanyId(null);
@@ -574,6 +623,11 @@ export function ProductionManagement({
     setCompPhone('');
     setCompAddress('');
     setCompColor('indigo');
+    setCompIsTaxCustomer(false);
+    setCompTaxTin('');
+    setCompTaxLegalName('');
+    setCompTaxAddress('');
+    setCompTaxPhone('');
   };
 
   const handleEditCompany = (c: ClientCompanyEntity) => {
@@ -584,6 +638,12 @@ export function ProductionManagement({
     setCompPhone(c.phone);
     setCompAddress(c.address || '');
     setCompColor(c.colorScheme || 'indigo');
+    const tp = getCompanyTaxProfile(c);
+    setCompIsTaxCustomer(Boolean(tp?.isTaxCustomer));
+    setCompTaxTin(tp?.taxTin || '');
+    setCompTaxLegalName(tp?.taxLegalName || c.name);
+    setCompTaxAddress(tp?.taxAddress || c.address || '');
+    setCompTaxPhone(tp?.taxPhone || c.phone || '');
   };
 
   const handleCompanySubmit = async (e: React.FormEvent) => {
@@ -592,6 +652,7 @@ export function ProductionManagement({
     const contactTrim = compContact.trim();
     const emailTrim = compEmail.trim();
     const phoneTrim = compPhone.trim();
+    const cleanTin = compIsTaxCustomer ? normalizeTin9(compTaxTin) : '';
 
     if (nameTrim.length < 2 || nameTrim.length > 120) {
       showError('Company Name must be between 2 and 120 characters.');
@@ -599,6 +660,12 @@ export function ProductionManagement({
     }
     if (contactTrim.length < 2 || contactTrim.length > 100) {
       showError('Contact Person must be between 2 and 100 characters.');
+      return;
+    }
+    if (compIsTaxCustomer && !isValidTin9(cleanTin)) {
+      showError(
+        'Tax Customer kiyala mark kalama 9-digit Purchaser TIN eka hariyata danna one (e.g. 114000000).'
+      );
       return;
     }
     if (
@@ -610,6 +677,15 @@ export function ProductionManagement({
       return;
     }
 
+    const taxProfilePayload: CustomerTaxProfile = {
+      isTaxCustomer: compIsTaxCustomer,
+      taxTin: cleanTin,
+      taxLegalName: compIsTaxCustomer ? (compTaxLegalName.trim() || nameTrim) : '',
+      taxAddress: compIsTaxCustomer ? (compTaxAddress.trim() || compAddress.trim()) : '',
+      taxPhone: compIsTaxCustomer ? (compTaxPhone.trim() || phoneTrim) : '',
+      defaultVatRate: compIsTaxCustomer ? 18 : 0,
+    };
+
     setIsSubmitting(true);
     const res = await saveCompanyAction(
       {
@@ -619,6 +695,7 @@ export function ProductionManagement({
         phone: phoneTrim,
         address: compAddress.trim(),
         colorScheme: compColor,
+        ...taxProfilePayload,
       },
       editingCompanyId || undefined
     );
@@ -629,7 +706,21 @@ export function ProductionManagement({
       return;
     }
 
-    const saved = res.company;
+    const saved = { ...res.company, ...taxProfilePayload };
+    try {
+      await saveCustomerTaxProfileAction({
+        keys: [saved.id, saved.name, taxProfilePayload.taxLegalName],
+        profile: taxProfilePayload,
+      });
+      setCustomerTaxProfilesMap((prev) => ({
+        ...prev,
+        [normalizeCustomerTaxKey(saved.id)]: taxProfilePayload,
+        [normalizeCustomerTaxKey(saved.name)]: taxProfilePayload,
+      }));
+    } catch {
+      // Ignore secondary profile error
+    }
+
     setCompanies((prev) =>
       editingCompanyId
         ? prev.map((item) => (item.id === editingCompanyId ? saved : item))
@@ -637,8 +728,8 @@ export function ProductionManagement({
     );
     showSuccess(
       editingCompanyId
-        ? `Company "${saved.name}" updated.`
-        : `Company "${saved.name}" registered.`
+        ? `Company "${saved.name}" updated${saved.isTaxCustomer ? ` (Tax TIN: ${saved.taxTin})` : ''}.`
+        : `Company "${saved.name}" registered${saved.isTaxCustomer ? ` (Tax TIN: ${saved.taxTin})` : ''}.`
     );
     resetCompanyForm();
   };
@@ -7104,6 +7195,95 @@ export function ProductionManagement({
                 </select>
               </div>
 
+              {/* Conditional Tax Customer Toggle & Details */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-3">
+                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                  <div>
+                    <div className="text-xs font-extrabold text-slate-800">
+                      Tax Invoice Customer (VAT Registered)
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      Tax Invoice illana customers la witharak mark karanna.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={compIsTaxCustomer}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setCompIsTaxCustomer(checked);
+                      if (checked && !compTaxLegalName.trim()) {
+                        setCompTaxLegalName(compName.trim());
+                      }
+                      if (checked && !compTaxAddress.trim()) {
+                        setCompTaxAddress(compAddress.trim());
+                      }
+                      if (checked && !compTaxPhone.trim()) {
+                        setCompTaxPhone(compPhone.trim());
+                      }
+                    }}
+                    className="w-4 h-4 accent-persian-700 cursor-pointer"
+                  />
+                </label>
+
+                {compIsTaxCustomer && (
+                  <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                    <div>
+                      <label className="block text-[11px] font-extrabold text-violet-800 mb-1">
+                        Customer 9-Digit TIN (VAT Reg.) *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={compTaxTin}
+                        onChange={(e) => setCompTaxTin(normalizeTin9(e.target.value))}
+                        placeholder="9 digits e.g. 114000000"
+                        maxLength={15}
+                        className="w-full p-2 bg-white border border-violet-300 rounded-lg text-xs font-mono font-bold outline-none focus:border-violet-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                        VAT Registered Legal Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={compTaxLegalName}
+                        onChange={(e) => setCompTaxLegalName(e.target.value)}
+                        placeholder="Registered name as per VAT certificate"
+                        className="w-full p-2 bg-white border border-slate-300 rounded-lg text-xs font-semibold outline-none focus:border-persian-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                        VAT Registered Address *
+                      </label>
+                      <textarea
+                        rows={2}
+                        required
+                        value={compTaxAddress}
+                        onChange={(e) => setCompTaxAddress(e.target.value)}
+                        placeholder="Official VAT Certificate address"
+                        className="w-full p-2 bg-white border border-slate-300 rounded-lg text-xs outline-none focus:border-persian-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                        Tax Contact Tel (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={compTaxPhone}
+                        onChange={(e) => setCompTaxPhone(e.target.value)}
+                        placeholder="Optional telephone"
+                        className="w-full p-2 bg-white border border-slate-300 rounded-lg text-xs outline-none focus:border-persian-500"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
@@ -7165,10 +7345,20 @@ export function ProductionManagement({
                           ((s.clientId && s.clientId === c.id) ||
                             s.company.trim().toLowerCase() === c.name.trim().toLowerCase())
                       ).length;
+                      const tp = getCompanyTaxProfile(c);
                       return (
                         <tr key={c.id} className="hover:bg-slate-50">
                           <th scope="row" className="p-4 font-bold text-persian-900 bg-white">
-                            {c.name}
+                            <div>{c.name}</div>
+                            {tp?.isTaxCustomer ? (
+                              <span className="mt-1 inline-block px-2 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-200 text-[10px] font-mono font-extrabold">
+                                TAX • TIN: {tp.taxTin || 'Missing'}
+                              </span>
+                            ) : (
+                              <span className="mt-1 inline-block px-2 py-0.5 rounded bg-slate-100 text-slate-500 text-[9.5px] font-bold">
+                                Normal (Non-Tax)
+                              </span>
+                            )}
                           </th>
                           <td className="p-4 text-slate-700">{c.contactPerson}</td>
                           <td className="p-4 text-slate-600 text-xs">{c.address || '-'}</td>

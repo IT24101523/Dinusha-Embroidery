@@ -19,6 +19,10 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { BillingInvoice, BillingPaymentRecord, BillingQuote } from '@/actions/billing';
+import {
+  GazetteTaxInvoicePreview,
+  downloadGazetteTaxInvoicePdf,
+} from './gazette-tax-invoice-sheet';
 
 export interface NewInvoicePaymentInput {
   amount: number;
@@ -198,13 +202,18 @@ export function DocumentPreviewModal({
   const handleDownloadPdf = async () => {
     setIsDownloadingPdf(true);
     try {
+      const logoDataUrl = await loadImageAsDataUrl('/images/dinusha-logo.jpg');
+      if (isInvoice && isTaxDoc && inv) {
+        downloadGazetteTaxInvoicePdf(inv, logoDataUrl);
+        return;
+      }
+
       const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
       const pageW = pdf.internal.pageSize.getWidth();
       const marginX = 14;
       let cursorY = 14;
 
       // Logo (optional, never blocks PDF download)
-      const logoDataUrl = await loadImageAsDataUrl('/images/dinusha-logo.jpg');
       if (logoDataUrl) {
         try {
           pdf.addImage(logoDataUrl, 'JPEG', marginX, cursorY, 17, 17);
@@ -632,11 +641,13 @@ export function DocumentPreviewModal({
   <title>${docNumber} - Dinusha Embroidery</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
-    @page { size: A4; margin: 12mm; }
-    body { font-family: 'Inter', system-ui, -apple-system, sans-serif; color: #0f172a; background: #fff; }
+    @page { size: A4 portrait; margin: 12mm; }
+    html, body { margin: 0; padding: 0; background: #fff; color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    body { font-family: 'Inter', system-ui, -apple-system, sans-serif; }
+    .font-serif { font-family: 'Times New Roman', Times, Georgia, serif; }
   </style>
 </head>
-<body class="p-4">
+<body class="m-0 p-0 bg-white">
   ${htmlContent}
   <script>
     window.onload = function() {
@@ -959,11 +970,19 @@ export function DocumentPreviewModal({
           <div
             ref={printAreaRef}
             className={`bg-white w-full mx-auto h-fit border border-slate-200 text-slate-800 ${
-              inline
+              isInvoice && isTaxDoc
+                ? inline
+                  ? 'max-w-[760px] rounded-xl shadow-md'
+                  : 'max-w-[794px] rounded-2xl shadow-lg'
+                : inline
                 ? 'max-w-[760px] rounded-xl shadow-md p-4 sm:p-5 space-y-3.5'
                 : 'max-w-[840px] rounded-2xl shadow-lg p-6 sm:p-8 space-y-6'
             }`}
           >
+            {isInvoice && isTaxDoc && inv ? (
+              <GazetteTaxInvoicePreview inv={inv} inline={inline} />
+            ) : (
+              <>
             {/* LETTERHEAD */}
             <div
               className={`flex flex-col sm:flex-row sm:items-start justify-between border-b-2 border-slate-900 ${
@@ -1405,6 +1424,8 @@ export function DocumentPreviewModal({
                 <p className="font-bold text-slate-700">Authorized Signature</p>
               </div>
             </div>
+              </>
+            )}
           </div>
         </div>
 

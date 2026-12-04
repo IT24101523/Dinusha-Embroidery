@@ -785,6 +785,16 @@ export function PayrollManager({
                     },
                   },
                   {
+                    id: 'bill-taxInvoices',
+                    label: 'Tax Invoices (VAT)',
+                    icon: Receipt,
+                    isSelected: activeTab === 'quotations' && billingSubTab === 'taxInvoices',
+                    onSelect: () => {
+                      setActiveTab('quotations');
+                      setBillingSubTab('taxInvoices');
+                    },
+                  },
+                  {
                     id: 'bill-quotes',
                     label: 'All Quotes (QT)',
                     icon: FileText,
@@ -823,6 +833,16 @@ export function PayrollManager({
                     onSelect: () => {
                       setActiveTab('quotations');
                       setBillingSubTab('webInquiries');
+                    },
+                  },
+                  {
+                    id: 'bill-taxSummary',
+                    label: 'Monthly Tax Summary (VAT)',
+                    icon: Receipt,
+                    isSelected: activeTab === 'quotations' && billingSubTab === 'taxSummary',
+                    onSelect: () => {
+                      setActiveTab('quotations');
+                      setBillingSubTab('taxSummary');
                     },
                   },
                 ],

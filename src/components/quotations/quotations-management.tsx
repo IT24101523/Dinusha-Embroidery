@@ -36,6 +36,29 @@ import {
 } from '@/actions/admin-users';
 import { LOCAL_APPROVAL_REQUESTS_KEY } from '@/components/admin/admin-user-management';
 import { DocumentPreviewModal, type NewInvoicePaymentInput } from './invoice-pdf-preview';
+import {
+  GazetteTaxInvoicePreview,
+  computeTaxInvoiceBreakdownLkr,
+} from './gazette-tax-invoice-sheet';
+import { MonthlyVatSummaryTab } from './monthly-vat-summary-tab';
+import {
+  fetchTaxComplianceAction,
+  saveCustomerTaxProfileAction,
+} from '@/actions/tax-compliance';
+import {
+  DEFAULT_SUPPLIER_TAX_PROFILE,
+  type CustomerTaxProfile,
+  type InputVatPurchaseRecord,
+  type SupplierTaxProfile,
+  extractTaxInvoiceSerialTail,
+  generateGazetteTaxInvoiceNo,
+  isGazetteTaxInvoiceNo,
+  isValidTin9,
+  normalizeCustomerTaxKey,
+  normalizeTin9,
+  numberToLkrWords,
+  round2,
+} from '@/lib/tax-invoice-utils';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
@@ -57,6 +80,7 @@ import {
   Package,
   Pencil,
   Plus,
+  Receipt,
   Search,
   ShieldAlert,
   Trash2,
@@ -66,7 +90,14 @@ import {
   X,
 } from 'lucide-react';
 
-export type BillingWorkspaceTab = 'invoices' | 'quotes' | 'customers' | 'items' | 'webInquiries';
+export type BillingWorkspaceTab =
+  | 'invoices'
+  | 'taxInvoices'
+  | 'quotes'
+  | 'customers'
+  | 'items'
+  | 'webInquiries'
+  | 'taxSummary';
 
 interface QuotationsManagementProps {
   initialQuotations: ProductionQuotationEntity[];
@@ -187,7 +218,32 @@ export function QuotationsManagement({
 
   const [isTaxInvoice, setIsTaxInvoice] = useState<boolean>(false);
   const [customerTaxNo, setCustomerTaxNo] = useState<string>('');
-  const [supplierTaxNo, setSupplierTaxNo] = useState<string>('');
+  const [supplierTaxNo, setSupplierTaxNo] = useState<string>(
+    DEFAULT_SUPPLIER_TAX_PROFILE.supplierTin
+  );
+  const [dateOfSupply, setDateOfSupply] = useState<string>(todayIso);
+  const [placeOfSupply, setPlaceOfSupply] = useState<string>(
+    DEFAULT_SUPPLIER_TAX_PROFILE.defaultPlaceOfSupply
+  );
+  const [exchangeRateLkr, setExchangeRateLkr] = useState<string>('295.00');
+
+  const [supplierTaxProfile, setSupplierTaxProfile] = useState<SupplierTaxProfile>(
+    DEFAULT_SUPPLIER_TAX_PROFILE
+  );
+  const [customerTaxProfiles, setCustomerTaxProfiles] = useState<
+    Record<string, CustomerTaxProfile>
+  >({});
+  const [inputVatRecords, setInputVatRecords] = useState<InputVatPurchaseRecord[]>([]);
+
+  // Modal state for marking/editing any existing customer's Tax details
+  const [editingCustTaxTarget, setEditingCustTaxTarget] = useState<BillingCustomer | null>(null);
+  const [custModalIsTax, setCustModalIsTax] = useState<boolean>(false);
+  const [custModalTin, setCustModalTin] = useState<string>('');
+  const [custModalLegalName, setCustModalLegalName] = useState<string>('');
+  const [custModalAddress, setCustModalAddress] = useState<string>('');
+  const [custModalPhone, setCustModalPhone] = useState<string>('');
+  const [savingCustTax, setSavingCustTax] = useState<boolean>(false);
+  const [showTaxSpecimenPreview, setShowTaxSpecimenPreview] = useState<boolean>(false);
 
   const [docNumber, setDocNumber] = useState('');
   const [refOrOrderNumber, setRefOrOrderNumber] = useState('');
@@ -231,6 +287,20 @@ export function QuotationsManagement({
   const [newCustEmail, setNewCustEmail] = useState('');
   const [newCustPhone, setNewCustPhone] = useState('');
   const [newCustAddress, setNewCustAddress] = useState('');
+  const [newCustIsTax, setNewCustIsTax] = useState(false);
+  const [newCustTaxTin, setNewCustTaxTin] = useState('');
+  const [newCustTaxLegalName, setNewCustTaxLegalName] = useState('');
+  const [newCustTaxAddress, setNewCustTaxAddress] = useState('');
+  const [newCustTaxPhone, setNewCustTaxPhone] = useState('');
+  const [editingCustomerTarget, setEditingCustomerTarget] = useState<BillingCustomer | null>(null);
+  const [savingCustomerForm, setSavingCustomerForm] = useState(false);
+  const [erpCompanies, setErpCompanies] = useState(productionBundle?.companies || []);
+
+  useEffect(() => {
+    if (productionBundle?.companies) {
+      setErpCompanies(productionBundle.companies);
+    }
+  }, [productionBundle?.companies]);
 
   const [newItemName, setNewItemName] = useState('');
   const [newItemSku, setNewItemSku] = useState('');
@@ -313,11 +383,20 @@ export function QuotationsManagement({
   useEffect(() => {
     let active = true;
     async function load() {
-      const [res, reqRes] = await Promise.all([
+      const [res, reqRes, taxRes] = await Promise.all([
         fetchBillingBundleAction(),
         fetchApprovalRequestsAction().catch(() => ({ success: false, requests: [] })),
+        fetchTaxComplianceAction().catch(() => null),
       ]);
       if (!active) return;
+
+      if (taxRes && taxRes.success) {
+        setSupplierTaxProfile(taxRes.data.supplierProfile);
+        setSupplierTaxNo(taxRes.data.supplierProfile.supplierTin);
+        setPlaceOfSupply(taxRes.data.supplierProfile.defaultPlaceOfSupply || 'Weliweriya');
+        setCustomerTaxProfiles(taxRes.data.customerProfiles || {});
+        setInputVatRecords(taxRes.data.inputVatRecords || []);
+      }
 
       const localReqs = safeReadLocal<ErpApprovalRequestEntity[]>(
         LOCAL_APPROVAL_REQUESTS_KEY,
@@ -494,37 +573,65 @@ export function QuotationsManagement({
     });
   }, [productionBundle?.styles, companyName, customerName, customerId]);
 
-  // Merged Customers (ERP Partner Companies + Custom Customers)
+  // Merged Customers (ERP Partner Companies + Custom Customers) enriched with Tax Profiles
   const allCustomers: BillingCustomer[] = useMemo(() => {
     const map = new Map<string, BillingCustomer>();
-    (productionBundle?.companies || []).forEach((c) => {
+    const applyTaxOverlay = (base: BillingCustomer): BillingCustomer => {
+      const p =
+        customerTaxProfiles[normalizeCustomerTaxKey(base.id)] ||
+        customerTaxProfiles[normalizeCustomerTaxKey(base.companyName)] ||
+        customerTaxProfiles[normalizeCustomerTaxKey(base.customerName)];
+      if (p) {
+        return {
+          ...base,
+          isTaxCustomer: p.isTaxCustomer,
+          taxTin: p.taxTin,
+          taxLegalName: p.taxLegalName,
+          taxAddress: p.taxAddress,
+          taxPhone: p.taxPhone,
+          defaultVatRate: p.defaultVatRate,
+        };
+      }
+      return base;
+    };
+
+    erpCompanies.forEach((c) => {
       const key = c.name.trim().toLowerCase();
       if (!key) return;
       const addrLines = [
         c.address ? c.address.trim() : '',
         c.contactPerson ? `Attn: ${c.contactPerson.trim()}` : '',
       ].filter(Boolean);
-      map.set(key, {
-        id: `erp-comp-${c.id}`,
-        customerName: c.name,
-        companyName: c.name,
-        email: c.email || '',
-        phone: c.phone || '',
-        billingAddress: addrLines.join('\n'),
-        shippingAddress: '',
-        notes: 'Synced from Production Partner Companies',
-        source: 'ERP_COMPANY',
-      });
+      map.set(
+        key,
+        applyTaxOverlay({
+          id: `erp-comp-${c.id}`,
+          customerName: c.contactPerson?.trim() || c.name,
+          companyName: c.name,
+          email: c.email || '',
+          phone: c.phone || '',
+          billingAddress: c.address ? c.address.trim() : addrLines.join('\n'),
+          shippingAddress: '',
+          notes: 'Synced from Production Partner Companies',
+          source: 'ERP_COMPANY',
+          isTaxCustomer: c.isTaxCustomer,
+          taxTin: c.taxTin,
+          taxLegalName: c.taxLegalName,
+          taxAddress: c.taxAddress,
+          taxPhone: c.taxPhone,
+          defaultVatRate: c.defaultVatRate,
+        })
+      );
     });
 
     customCustomers.forEach((c) => {
       const key = (c.companyName || c.customerName).trim().toLowerCase();
       if (!key) return;
-      map.set(key, c);
+      map.set(key, applyTaxOverlay(c));
     });
 
     return Array.from(map.values());
-  }, [productionBundle?.companies, customCustomers]);
+  }, [erpCompanies, customCustomers, customerTaxProfiles]);
 
   // Merged Items & Styles (Production Styles + Custom Catalog Items)
   const allCatalogItems: BillingCatalogItem[] = useMemo(() => {
@@ -654,13 +761,24 @@ export function QuotationsManagement({
     };
   }, [lineItems, discountValue, discountType, shippingCharges, adjustmentAmount, amountPaid]);
 
-  // Next sequence number starting from 0000001!
+  // Normal commercial invoice sequence (keeps Tax Invoice serials strictly separate)
   const getNextInvoiceNumber = () => {
     const maxNum = invoices.reduce((max, inv) => {
+      if (isGazetteTaxInvoiceNo(inv.invoiceNumber) || inv.isTaxInvoice) return max;
       const m = inv.invoiceNumber.match(/(\d+)$/);
       return m ? Math.max(max, parseInt(m[1], 10)) : max;
     }, 0);
     return `INV-${String(maxNum + 1).padStart(7, '0')}`;
+  };
+
+  // Gazette 2481/22 Tax Invoice sequence: YYMMM_DINUE_00001
+  const getNextTaxInvoiceNumber = (isoDate = docDate || todayIso) => {
+    const maxTail = invoices.reduce(
+      (max, inv) => Math.max(max, extractTaxInvoiceSerialTail(inv.invoiceNumber)),
+      0
+    );
+    const nextSeq = Math.max(supplierTaxProfile.nextTaxSerialNo || 1, maxTail + 1);
+    return generateGazetteTaxInvoiceNo(isoDate, supplierTaxProfile.branchCode || 'DINUE', nextSeq);
   };
 
   const getNextQuoteNumber = () => {
@@ -681,27 +799,74 @@ export function QuotationsManagement({
   };
 
   // Open New Invoice / New Quote Editor
-  const openNewInvoice = (prefillQuote?: BillingQuote) => {
+  const openNewInvoice = (prefillQuote?: BillingQuote, forceTaxMode?: boolean) => {
     setEditorError(null);
     setEditorKind('INVOICE');
     setEditingId(null);
-    setIsTaxInvoice(Boolean(prefillQuote?.isTaxInvoice));
-    setCustomerTaxNo(prefillQuote?.customerTaxNo || '');
-    setSupplierTaxNo(prefillQuote?.supplierTaxNo || '');
-    setDocNumber(getNextInvoiceNumber());
+
+    const taxCustFallback = allCustomers.find((c) => c.isTaxCustomer) || allCustomers[0];
+    const defaultCust = prefillQuote
+      ? allCustomers.find(
+          (c) =>
+            c.id === prefillQuote.customerId ||
+            c.companyName.toLowerCase() === (prefillQuote.companyName || '').toLowerCase()
+        ) || allCustomers[0]
+      : forceTaxMode
+      ? taxCustFallback
+      : allCustomers[0];
+
+    const autoIsTax =
+      forceTaxMode !== undefined
+        ? forceTaxMode
+        : prefillQuote?.isTaxInvoice !== undefined
+        ? Boolean(prefillQuote.isTaxInvoice)
+        : Boolean(defaultCust?.isTaxCustomer);
+    const vatPct = defaultCust?.defaultVatRate ?? supplierTaxProfile.defaultVatRate ?? 18;
+
+    setIsTaxInvoice(autoIsTax);
+    setCustomerTaxNo(
+      autoIsTax
+        ? normalizeTin9(prefillQuote?.customerTaxNo || defaultCust?.taxTin || '')
+        : ''
+    );
+    setSupplierTaxNo(
+      prefillQuote?.supplierTaxNo || supplierTaxProfile.supplierTin
+    );
+    setDocDate(todayIso);
+    setDateOfSupply(prefillQuote?.dateOfSupply || todayIso);
+    setPlaceOfSupply(
+      prefillQuote?.placeOfSupply || supplierTaxProfile.defaultPlaceOfSupply || 'Weliweriya'
+    );
+    setExchangeRateLkr(
+      prefillQuote?.exchangeRateLkr ? String(prefillQuote.exchangeRateLkr) : '295.00'
+    );
+    setDocNumber(autoIsTax ? getNextTaxInvoiceNumber(todayIso) : getNextInvoiceNumber());
     setRefOrOrderNumber(prefillQuote?.referenceNumber || '');
     setLinkedQuoteNumber(prefillQuote?.quoteNumber || '');
-    const defaultCust = allCustomers[0];
     setCustomerId(prefillQuote?.customerId || defaultCust?.id || '');
     setCustomerName(prefillQuote?.customerName || defaultCust?.customerName || '');
-    setCompanyName(prefillQuote?.companyName || defaultCust?.companyName || '');
-    setBillingAddress(prefillQuote?.billingAddress || defaultCust?.billingAddress || '');
-    setCustomerPhone(prefillQuote?.customerPhone || defaultCust?.phone || '');
+    setCompanyName(
+      (autoIsTax && defaultCust?.taxLegalName) ||
+        prefillQuote?.companyName ||
+        defaultCust?.companyName ||
+        ''
+    );
+    setBillingAddress(
+      (autoIsTax && defaultCust?.taxAddress) ||
+        prefillQuote?.billingAddress ||
+        defaultCust?.billingAddress ||
+        ''
+    );
+    setCustomerPhone(
+      (autoIsTax && defaultCust?.taxPhone) ||
+        prefillQuote?.customerPhone ||
+        defaultCust?.phone ||
+        ''
+    );
     setCustomerEmail(prefillQuote?.customerEmail || defaultCust?.email || '');
     setShippingAddress('');
-    setPaymentMethod('Cash');
+    setPaymentMethod(autoIsTax ? 'Bank Transfer' : 'Cash');
     setPaymentReference('');
-    setDocDate(todayIso);
     setPaymentTerms('Due On Receipt');
     setDueOrExpiryDate(todayIso);
     setSalesperson(prefillQuote?.salesperson || '');
@@ -712,8 +877,16 @@ export function QuotationsManagement({
     );
     setLineItems(
       prefillQuote && prefillQuote.lineItems.length > 0
-        ? prefillQuote.lineItems.map((l) => ({ ...l }))
-        : [createEmptyLineItem()]
+        ? prefillQuote.lineItems.map((l) => {
+            const nextTax = autoIsTax && (Number(l.taxPercent) || 0) === 0 ? vatPct : Number(l.taxPercent) || 0;
+            const base = (Number(l.qty) || 0) * (Number(l.rate) || 0);
+            return {
+              ...l,
+              taxPercent: nextTax,
+              amount: round2(base + (base * nextTax) / 100),
+            };
+          })
+        : [createEmptyLineItem(autoIsTax ? vatPct : 0)]
     );
     setDiscountValue(prefillQuote?.discountValue || 0);
     setDiscountType(prefillQuote?.discountType || 'PERCENT');
@@ -794,7 +967,12 @@ export function QuotationsManagement({
     setEditingId(inv.id);
     setIsTaxInvoice(Boolean(inv.isTaxInvoice));
     setCustomerTaxNo(inv.customerTaxNo || '');
-    setSupplierTaxNo(inv.supplierTaxNo || '');
+    setSupplierTaxNo(inv.supplierTaxNo || supplierTaxProfile.supplierTin);
+    setDateOfSupply(inv.dateOfSupply || inv.invoiceDate || todayIso);
+    setPlaceOfSupply(
+      inv.placeOfSupply || supplierTaxProfile.defaultPlaceOfSupply || 'Weliweriya'
+    );
+    setExchangeRateLkr(inv.exchangeRateLkr ? String(inv.exchangeRateLkr) : '295.00');
     setDocNumber(inv.invoiceNumber);
     setRefOrOrderNumber(inv.orderNumber);
     setLinkedQuoteNumber(inv.quoteNumber);
@@ -934,9 +1112,22 @@ export function QuotationsManagement({
 
   const handleToggleTaxInvoiceMode = (checked: boolean) => {
     setIsTaxInvoice(checked);
+    const vatRate = supplierTaxProfile.defaultVatRate || 18;
+    if (checked) {
+      if (!supplierTaxNo.trim()) {
+        setSupplierTaxNo(supplierTaxProfile.supplierTin);
+      }
+      if (!dateOfSupply) setDateOfSupply(docDate || todayIso);
+      if (!placeOfSupply) setPlaceOfSupply(supplierTaxProfile.defaultPlaceOfSupply || 'Weliweriya');
+      if (editorKind === 'INVOICE' && !editingId) {
+        setDocNumber(getNextTaxInvoiceNumber(docDate || todayIso));
+      }
+    } else if (editorKind === 'INVOICE' && !editingId) {
+      setDocNumber(getNextInvoiceNumber());
+    }
     setLineItems((prev) =>
       prev.map((row) => {
-        const nextTax = checked && row.taxPercent === 0 ? 18 : !checked ? 0 : row.taxPercent;
+        const nextTax = checked && row.taxPercent === 0 ? vatRate : !checked ? 0 : row.taxPercent;
         const base = (Number(row.qty) || 0) * (Number(row.rate) || 0);
         const tax = (base * nextTax) / 100;
         return {
@@ -972,6 +1163,44 @@ export function QuotationsManagement({
       setEditorError('Please add at least one line item.');
       return;
     }
+
+    const cleanSupTin = normalizeTin9(supplierTaxNo || supplierTaxProfile.supplierTin);
+    const cleanCustTin = normalizeTin9(customerTaxNo);
+    const parsedFx = docCurrency === 'LKR' ? 1 : parseFloat(exchangeRateLkr) || 0;
+
+    if (isTaxInvoice && editorKind === 'INVOICE') {
+      if (!isValidTin9(cleanSupTin)) {
+        setEditorError(
+          'Gazette 2481/22: Supplier 9-digit TIN eka hariyata danna one (Dinusha TIN: 243252067).'
+        );
+        return;
+      }
+      if (!isValidTin9(cleanCustTin)) {
+        setEditorError(
+          'Gazette 2481/22: Tax Invoice ekak hadanna Customer ge 9-digit TIN eka aniwaryayen danna one.'
+        );
+        return;
+      }
+      if (docCurrency !== 'LKR' && parsedFx <= 0) {
+        setEditorError(
+          `Gazette 2481/22 Sec 4.1(g): ${docCurrency} invoice ekak LKR wලින් pennanna Exchange Rate (1 ${docCurrency} = LKR) danna.`
+        );
+        return;
+      }
+      if (normalizedLines.some((l) => (Number(l.taxPercent) || 0) <= 0)) {
+        setEditorError(
+          'Gazette 2481/22 Sec 4.2: Tax Invoice ekaka athulath kala hakke VAT-applicable (VAT % > 0) items pamanai.'
+        );
+        return;
+      }
+    }
+
+    const activeVatRate =
+      normalizedLines.find((l) => Number(l.taxPercent) > 0)?.taxPercent ||
+      supplierTaxProfile.defaultVatRate ||
+      18;
+    const totalInLkr = round2(editorTotals.totalAmount * (docCurrency === 'LKR' ? 1 : parsedFx || 1));
+    const wordsLkr = isTaxInvoice ? numberToLkrWords(totalInLkr) : undefined;
 
     setIsSavingDoc(true);
 
@@ -1017,7 +1246,11 @@ export function QuotationsManagement({
 
         const payload: Omit<BillingInvoice, 'id' | 'createdAt'> & { id?: string } = {
           id: editingId || undefined,
-          invoiceNumber: docNumber.trim() || getNextInvoiceNumber(),
+          invoiceNumber:
+            docNumber.trim() ||
+            (isTaxInvoice
+              ? getNextTaxInvoiceNumber(docDate || todayIso)
+              : getNextInvoiceNumber()),
           orderNumber: refOrOrderNumber.trim(),
           quoteNumber: linkedQuoteNumber.trim(),
           customerId,
@@ -1027,9 +1260,19 @@ export function QuotationsManagement({
           shippingAddress: shippingAddress.trim(),
           customerPhone: customerPhone.trim(),
           customerEmail: customerEmail.trim(),
-          customerTaxNo: customerTaxNo.trim(),
-          supplierTaxNo: supplierTaxNo.trim(),
+          customerTaxNo: isTaxInvoice ? cleanCustTin : customerTaxNo.trim(),
+          supplierTaxNo: isTaxInvoice ? cleanSupTin : supplierTaxNo.trim(),
           isTaxInvoice,
+          dateOfSupply: dateOfSupply || docDate || todayIso,
+          placeOfSupply:
+            placeOfSupply.trim() || supplierTaxProfile.defaultPlaceOfSupply || 'Weliweriya',
+          exchangeRateLkr: docCurrency === 'LKR' ? 1 : parsedFx || 295,
+          vatRate: isTaxInvoice ? activeVatRate : 0,
+          amountInWords: wordsLkr,
+          supplierLegalName: supplierTaxProfile.supplierLegalName,
+          supplierAddress: supplierTaxProfile.supplierAddress,
+          supplierPhone: supplierTaxProfile.supplierPhone,
+          usdBankDetails: supplierTaxProfile.usdBankDetails,
           invoiceDate: docDate || todayIso,
           paymentTerms,
           dueDate: dueOrExpiryDate || docDate || todayIso,
@@ -1087,7 +1330,7 @@ export function QuotationsManagement({
         }
 
         setEditorKind(null);
-        setActiveTab('invoices');
+        setActiveTab(isTaxInvoice ? 'taxInvoices' : 'invoices');
         setPreviewDoc({ kind: 'INVOICE', data: finalInvoice });
         notify(`Invoice ${finalInvoice.invoiceNumber} saved successfully!`);
       } else if (editorKind === 'QUOTE') {
@@ -1495,9 +1738,55 @@ export function QuotationsManagement({
     notify(`Deleted quote ${qt.quoteNumber}`);
   };
 
+  const resetCustomerForm = () => {
+    setEditingCustomerTarget(null);
+    setNewCustName('');
+    setNewCustCompany('');
+    setNewCustEmail('');
+    setNewCustPhone('');
+    setNewCustAddress('');
+    setNewCustIsTax(false);
+    setNewCustTaxTin('');
+    setNewCustTaxLegalName('');
+    setNewCustTaxAddress('');
+    setNewCustTaxPhone('');
+  };
+
+  const startEditCustomer = (cust: BillingCustomer) => {
+    setEditingCustomerTarget(cust);
+    setNewCustName(cust.customerName || '');
+    setNewCustCompany(cust.companyName || '');
+    setNewCustEmail(cust.email || '');
+    setNewCustPhone(cust.phone || '');
+    setNewCustAddress(cust.billingAddress || '');
+    setNewCustIsTax(Boolean(cust.isTaxCustomer));
+    setNewCustTaxTin(normalizeTin9(cust.taxTin));
+    setNewCustTaxLegalName(cust.taxLegalName || cust.companyName || cust.customerName || '');
+    setNewCustTaxAddress(cust.taxAddress || cust.billingAddress || '');
+    setNewCustTaxPhone(cust.taxPhone || cust.phone || '');
+  };
+
   const handleAddCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCustName.trim()) return;
+
+    const cleanTin = newCustIsTax ? normalizeTin9(newCustTaxTin) : '';
+    if (newCustIsTax && !isValidTin9(cleanTin)) {
+      notify('Error: Tax Customer kenek nam 9-digit Purchaser TIN eka hariyata danna.');
+      return;
+    }
+
+    const taxProfile: CustomerTaxProfile = {
+      isTaxCustomer: newCustIsTax,
+      taxTin: cleanTin,
+      taxLegalName: newCustIsTax
+        ? newCustTaxLegalName.trim() || newCustCompany.trim() || newCustName.trim()
+        : '',
+      taxAddress: newCustIsTax ? newCustTaxAddress.trim() || newCustAddress.trim() : '',
+      taxPhone: newCustIsTax ? newCustTaxPhone.trim() || newCustPhone.trim() : '',
+      defaultVatRate: newCustIsTax ? supplierTaxProfile.defaultVatRate || 18 : 0,
+    };
+
     const payload = {
       customerName: newCustName.trim(),
       companyName: newCustCompany.trim() || newCustName.trim(),
@@ -1505,19 +1794,106 @@ export function QuotationsManagement({
       phone: newCustPhone.trim(),
       billingAddress: newCustAddress.trim(),
       shippingAddress: '',
-      notes: '',
+      notes: editingCustomerTarget?.notes || '',
+      ...taxProfile,
     };
 
-    // Also save to ERP Partner Companies (client_companies) in Supabase!
+    setSavingCustomerForm(true);
+
+    if (editingCustomerTarget) {
+      if (editingCustomerTarget.id.startsWith('erp-comp-')) {
+        const rawCompId = editingCustomerTarget.id.slice('erp-comp-'.length);
+        const compRes = await saveCompanyAction(
+          {
+            name: payload.companyName,
+            contactPerson: payload.customerName,
+            email: payload.email,
+            phone: payload.phone,
+            address: payload.billingAddress,
+            colorScheme: 'indigo',
+            ...taxProfile,
+          },
+          rawCompId
+        );
+
+        const updatedComp = compRes.company;
+        setErpCompanies((prev) =>
+          prev.map((c) =>
+            c.id === rawCompId
+              ? updatedComp || {
+                  ...c,
+                  name: payload.companyName,
+                  contactPerson: payload.customerName,
+                  email: payload.email,
+                  phone: payload.phone,
+                  address: payload.billingAddress,
+                  ...taxProfile,
+                }
+              : c
+          )
+        );
+      } else {
+        const res = await saveBillingCustomerAction({
+          ...payload,
+          id: editingCustomerTarget.id,
+        });
+        const updatedCust: BillingCustomer = res.data || {
+          ...editingCustomerTarget,
+          ...payload,
+        };
+        setCustomCustomers((prev) =>
+          prev.map((c) => (c.id === editingCustomerTarget.id ? updatedCust : c))
+        );
+      }
+
+      saveCustomerTaxProfileAction({
+        keys: [
+          editingCustomerTarget.id,
+          editingCustomerTarget.companyName,
+          payload.companyName,
+          payload.customerName,
+          taxProfile.taxLegalName,
+        ],
+        profile: taxProfile,
+      }).catch(() => {});
+
+      setCustomerTaxProfiles((prev) => ({
+        ...prev,
+        [normalizeCustomerTaxKey(editingCustomerTarget.id)]: taxProfile,
+        [normalizeCustomerTaxKey(payload.companyName)]: taxProfile,
+        [normalizeCustomerTaxKey(payload.customerName)]: taxProfile,
+        ...(taxProfile.taxLegalName
+          ? { [normalizeCustomerTaxKey(taxProfile.taxLegalName)]: taxProfile }
+          : {}),
+      }));
+
+      setSavingCustomerForm(false);
+      notify(
+        `Customer "${payload.companyName}" updated${
+          taxProfile.isTaxCustomer ? ` (Tax Customer • TIN: ${taxProfile.taxTin})` : ''
+        }!`
+      );
+      resetCustomerForm();
+      return;
+    }
+
+    // Create New Customer & Sync to ERP Partner Companies (clients table) in Supabase
     try {
-      await saveCompanyAction({
+      const compRes = await saveCompanyAction({
         name: payload.companyName,
         contactPerson: payload.customerName,
         email: payload.email,
         phone: payload.phone,
         address: payload.billingAddress,
         colorScheme: 'indigo',
+        ...taxProfile,
       });
+      if (compRes.success && compRes.company) {
+        setErpCompanies((prev) => [
+          compRes.company!,
+          ...prev.filter((c) => c.id !== compRes.company!.id),
+        ]);
+      }
     } catch {
       // ignore if duplicate
     }
@@ -1528,13 +1904,85 @@ export function QuotationsManagement({
       ...payload,
       source: 'CUSTOM',
     };
+
+    saveCustomerTaxProfileAction({
+      keys: [created.id, created.companyName, created.customerName],
+      profile: taxProfile,
+    }).catch(() => {});
+
+    setCustomerTaxProfiles((prev) => ({
+      ...prev,
+      [normalizeCustomerTaxKey(created.id)]: taxProfile,
+      [normalizeCustomerTaxKey(created.companyName)]: taxProfile,
+      [normalizeCustomerTaxKey(created.customerName)]: taxProfile,
+    }));
+
     setCustomCustomers((prev) => [created, ...prev]);
-    setNewCustName('');
-    setNewCustCompany('');
-    setNewCustEmail('');
-    setNewCustPhone('');
-    setNewCustAddress('');
-    notify(`Customer "${created.customerName}" registered`);
+    setSavingCustomerForm(false);
+    resetCustomerForm();
+    notify(
+      `Customer "${created.customerName}" registered${
+        taxProfile.isTaxCustomer ? ` (Tax Customer • TIN: ${taxProfile.taxTin})` : ''
+      }`
+    );
+  };
+
+  const openCustomerTaxSetupModal = (cust: BillingCustomer) => {
+    setEditingCustTaxTarget(cust);
+    setCustModalIsTax(Boolean(cust.isTaxCustomer));
+    setCustModalTin(normalizeTin9(cust.taxTin));
+    setCustModalLegalName(cust.taxLegalName || cust.companyName || cust.customerName);
+    setCustModalAddress(cust.taxAddress || cust.billingAddress || '');
+    setCustModalPhone(cust.taxPhone || cust.phone || '');
+  };
+
+  const handleSaveCustomerTaxSetupModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCustTaxTarget) return;
+    const cleanTin = custModalIsTax ? normalizeTin9(custModalTin) : '';
+    if (custModalIsTax && !isValidTin9(cleanTin)) {
+      notify('Error: Please enter a valid 9-digit Customer TIN.');
+      return;
+    }
+
+    const nextProfile: CustomerTaxProfile = {
+      isTaxCustomer: custModalIsTax,
+      taxTin: cleanTin,
+      taxLegalName: custModalIsTax
+        ? custModalLegalName.trim() || editingCustTaxTarget.companyName
+        : '',
+      taxAddress: custModalIsTax
+        ? custModalAddress.trim() || editingCustTaxTarget.billingAddress
+        : '',
+      taxPhone: custModalIsTax ? custModalPhone.trim() || editingCustTaxTarget.phone : '',
+      defaultVatRate: custModalIsTax ? supplierTaxProfile.defaultVatRate || 18 : 0,
+    };
+
+    setSavingCustTax(true);
+    await saveCustomerTaxProfileAction({
+      keys: [
+        editingCustTaxTarget.id,
+        editingCustTaxTarget.companyName,
+        editingCustTaxTarget.customerName,
+        nextProfile.taxLegalName,
+      ],
+      profile: nextProfile,
+    });
+    setSavingCustTax(false);
+
+    setCustomerTaxProfiles((prev) => ({
+      ...prev,
+      [normalizeCustomerTaxKey(editingCustTaxTarget.id)]: nextProfile,
+      [normalizeCustomerTaxKey(editingCustTaxTarget.companyName)]: nextProfile,
+      [normalizeCustomerTaxKey(editingCustTaxTarget.customerName)]: nextProfile,
+    }));
+
+    setEditingCustTaxTarget(null);
+    notify(
+      nextProfile.isTaxCustomer
+        ? `Marked "${editingCustTaxTarget.companyName}" as Tax Customer (TIN: ${nextProfile.taxTin})`
+        : `Marked "${editingCustTaxTarget.companyName}" as Normal (Non-Tax) Customer`
+    );
   };
 
   const handleAddItem = async (e: React.FormEvent) => {
@@ -1584,6 +2032,134 @@ export function QuotationsManagement({
       );
     });
   }, [invoices, invoiceSearch, invoiceStatusFilter]);
+
+  const taxInvoicesOnly = useMemo(
+    () =>
+      invoices.filter(
+        (inv) => Boolean(inv.isTaxInvoice) || isGazetteTaxInvoiceNo(inv.invoiceNumber)
+      ),
+    [invoices]
+  );
+
+  const filteredTaxInvoices = useMemo(() => {
+    const q = invoiceSearch.trim().toLowerCase();
+    return taxInvoicesOnly.filter((inv) => {
+      const overdueDays = computeOverdueDays(inv.dueDate, inv.balanceDue);
+      if (invoiceStatusFilter === 'OVERDUE' && overdueDays <= 0) return false;
+      if (
+        invoiceStatusFilter !== 'ALL' &&
+        invoiceStatusFilter !== 'OVERDUE' &&
+        inv.status !== invoiceStatusFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        inv.invoiceNumber.toLowerCase().includes(q) ||
+        inv.customerName.toLowerCase().includes(q) ||
+        inv.companyName.toLowerCase().includes(q) ||
+        (inv.customerTaxNo || '').toLowerCase().includes(q) ||
+        inv.orderNumber.toLowerCase().includes(q) ||
+        inv.subject.toLowerCase().includes(q)
+      );
+    });
+  }, [taxInvoicesOnly, invoiceSearch, invoiceStatusFilter]);
+
+  const taxInvoicesSummaryLkr = useMemo(() => {
+    let count = 0;
+    let supplyLkr = 0;
+    let vatLkr = 0;
+    let inclVatLkr = 0;
+    taxInvoicesOnly.forEach((inv) => {
+      if (inv.status === 'VOID') return;
+      count += 1;
+      const calc = computeTaxInvoiceBreakdownLkr(inv);
+      supplyLkr += calc.totalValueSupplyLkr;
+      vatLkr += calc.vatAmountLkr;
+      inclVatLkr += calc.totalInclVatLkr;
+    });
+    return {
+      count,
+      supplyLkr: round2(supplyLkr),
+      vatLkr: round2(vatLkr),
+      inclVatLkr: round2(inclVatLkr),
+    };
+  }, [taxInvoicesOnly]);
+
+  const sampleSpecimenInvoice: BillingInvoice = useMemo(() => {
+    if (taxInvoicesOnly[0]) return taxInvoicesOnly[0];
+    const taxCust = allCustomers.find((c) => c.isTaxCustomer) || allCustomers[0];
+    const vatRate = supplierTaxProfile.defaultVatRate || 18;
+    const base = 150000;
+    const vatAmt = round2((base * vatRate) / 100);
+    return {
+      id: 'specimen-preview',
+      invoiceNumber: getNextTaxInvoiceNumber(todayIso),
+      orderNumber: 'PO-2026/001',
+      quoteNumber: '',
+      customerId: taxCust?.id || '',
+      customerName: taxCust?.customerName || 'Sample Apparel (Pvt) Ltd',
+      companyName: taxCust?.taxLegalName || taxCust?.companyName || 'Sample Apparel (Pvt) Ltd',
+      billingAddress:
+        taxCust?.taxAddress || taxCust?.billingAddress || 'No. 45, Industrial Zone, Katunayake',
+      shippingAddress: '',
+      customerPhone: taxCust?.taxPhone || taxCust?.phone || '0112255000',
+      customerEmail: taxCust?.email || '',
+      customerTaxNo: normalizeTin9(taxCust?.taxTin) || '114000000',
+      supplierTaxNo: supplierTaxProfile.supplierTin,
+      isTaxInvoice: true,
+      dateOfSupply: todayIso,
+      placeOfSupply: supplierTaxProfile.defaultPlaceOfSupply || 'Weliweriya',
+      exchangeRateLkr: 1,
+      vatRate,
+      amountInWords: numberToLkrWords(base + vatAmt),
+      supplierLegalName: supplierTaxProfile.supplierLegalName,
+      supplierAddress: supplierTaxProfile.supplierAddress,
+      supplierPhone: supplierTaxProfile.supplierPhone,
+      usdBankDetails: supplierTaxProfile.usdBankDetails,
+      invoiceDate: todayIso,
+      paymentTerms: 'Due On Receipt',
+      dueDate: todayIso,
+      salesperson: '',
+      subject: 'Garment Embroidery Services',
+      status: 'DRAFT',
+      currency: 'LKR',
+      lineItems: [
+        {
+          id: 'spec-1',
+          styleCode: 'ST-001',
+          itemName: 'Logo Chest Embroidery (Bulk Production)',
+          description: '6-color satin stitch embroidery',
+          orderQty: 1000,
+          missingPanelsQty: 0,
+          damagedQty: 0,
+          freeSampleQty: 0,
+          qty: 1000,
+          unit: 'pcs',
+          rate: 150,
+          currency: 'LKR',
+          taxPercent: vatRate,
+          amount: base + vatAmt,
+        },
+      ],
+      subTotal: base,
+      taxTotal: vatAmt,
+      discountValue: 0,
+      discountType: 'PERCENT',
+      shippingCharges: 0,
+      adjustmentLabel: '',
+      adjustmentAmount: 0,
+      totalAmount: base + vatAmt,
+      amountPaid: 0,
+      balanceDue: base + vatAmt,
+      paymentMethod: 'Bank Transfer',
+      paymentReference: '',
+      paymentHistory: [],
+      customerNotes: '',
+      termsAndConditions: '',
+      createdAt: todayIso,
+    };
+  }, [taxInvoicesOnly, allCustomers, supplierTaxProfile, todayIso]);
 
   const filteredQuotes = useMemo(() => {
     const q = quoteSearch.trim().toLowerCase();
@@ -1662,10 +2238,10 @@ export function QuotationsManagement({
               </span>
             </div>
             <h2 className="text-xl sm:text-2xl font-black tracking-tight">
-              Invoices, Tax Invoices &amp; Quotations
+              Invoices, Gazette Tax Invoices &amp; Quotations
             </h2>
             <p className="text-xs text-blue-200/80">
-              Create Commercial or Tax Invoices (`INV-0000001`+) &amp; Quotations (`QT-0000001`+) linked with Production Styles &amp; Customers.
+              DINUSHA EMBROIDERY INTERNATIONAL (PVT) LTD • TIN: {supplierTaxProfile.supplierTin} • Tax Invoices ({supplierTaxProfile.branchCode} • 26DEC_DINUE_00001), Normal Invoices (INV-0000001+) &amp; Quotations.
             </p>
           </div>
 
@@ -1680,11 +2256,19 @@ export function QuotationsManagement({
             </button>
             <button
               type="button"
-              onClick={() => openNewInvoice()}
+              onClick={() => openNewInvoice(undefined, false)}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black shadow-md transition cursor-pointer"
             >
               <FilePlus2 className="w-4 h-4" />
               + New Invoice (INV)
+            </button>
+            <button
+              type="button"
+              onClick={() => openNewInvoice(undefined, true)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-violet-500 hover:bg-violet-400 text-white text-xs font-black shadow-md transition cursor-pointer"
+            >
+              <Receipt className="w-4 h-4" />
+              + New Tax Invoice
             </button>
           </div>
         </div>
@@ -1693,6 +2277,7 @@ export function QuotationsManagement({
         <div className="flex flex-wrap gap-2 mt-5 pt-4 border-t border-white/15">
           {[
             { id: 'invoices', label: `All Invoices (${invoices.length})`, icon: FileCheck2 },
+            { id: 'taxInvoices', label: `Tax Invoices (${taxInvoicesOnly.length})`, icon: Receipt },
             { id: 'quotes', label: `All Quotes (${quotes.length})`, icon: FileText },
             { id: 'customers', label: `Customers (${allCustomers.length})`, icon: Users },
             { id: 'items', label: `Items & Styles (${allCatalogItems.length})`, icon: Package },
@@ -1700,6 +2285,11 @@ export function QuotationsManagement({
               id: 'webInquiries',
               label: `Website Quote Requests (${webQuotations.length})`,
               icon: Mail,
+            },
+            {
+              id: 'taxSummary',
+              label: 'Monthly Tax Summary (VAT)',
+              icon: Layers,
             },
           ].map((t) => {
             const Icon = t.icon;
@@ -2146,6 +2736,348 @@ export function QuotationsManagement({
       )}
 
       {/* =========================================================
+          TAB 1B: DEDICATED TAX INVOICES (GAZETTE 2481/22)
+      ========================================================= */}
+      {activeTab === 'taxInvoices' && (
+        <div className="space-y-5">
+          {/* LKR TAX INVOICES KPI BANNER */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white rounded-2xl border border-violet-200 p-4 shadow-xs">
+              <p className="text-[10px] font-extrabold uppercase tracking-wider text-violet-700">
+                Gazette Tax Invoices
+              </p>
+              <p className="text-2xl font-black text-slate-900 mt-1 tabular-nums">
+                {taxInvoicesSummaryLkr.count}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Format: <span className="font-mono font-bold">YYMMM_{supplierTaxProfile.branchCode}_XXXXX</span>
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs">
+              <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                Total Value of Supply (LKR)
+              </p>
+              <p className="text-xl font-black text-slate-900 mt-1 tabular-nums">
+                {formatMoney(taxInvoicesSummaryLkr.supplyLkr, 'LKR')}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">Excl. VAT (All Active Tax Inv.)</p>
+            </div>
+            <div className="bg-white rounded-2xl border border-violet-200 bg-violet-50/30 p-4 shadow-xs">
+              <p className="text-[10px] font-extrabold uppercase tracking-wider text-violet-700">
+                Total Output VAT (18% LKR)
+              </p>
+              <p className="text-xl font-black text-violet-900 mt-1 tabular-nums">
+                {formatMoney(taxInvoicesSummaryLkr.vatLkr, 'LKR')}
+              </p>
+              <p className="text-[11px] text-violet-700 mt-0.5">
+                Supplier TIN: <span className="font-mono font-bold">{supplierTaxProfile.supplierTin}</span>
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl border border-emerald-200 p-4 shadow-xs">
+              <p className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
+                Total Consideration Incl. VAT
+              </p>
+              <p className="text-xl font-black text-emerald-800 mt-1 tabular-nums">
+                {formatMoney(taxInvoicesSummaryLkr.inclVatLkr, 'LKR')}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">Gazette 2481/22 Statutory LKR</p>
+            </div>
+          </div>
+
+          {/* TAX FILTER & ACTION BAR */}
+          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-64">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={invoiceSearch}
+                  onChange={(e) => setInvoiceSearch(e.target.value)}
+                  placeholder="Search Tax Inv#, TIN, Customer..."
+                  className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium outline-none focus:bg-white focus:border-violet-600"
+                />
+              </div>
+              {(['ALL', 'DRAFT', 'SENT', 'PARTIAL', 'PAID', 'OVERDUE'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setInvoiceStatusFilter(st)}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition cursor-pointer ${
+                    invoiceStatusFilter === st
+                      ? 'bg-violet-800 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowTaxSpecimenPreview((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                  showTaxSpecimenPreview
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" />
+                {showTaxSpecimenPreview ? 'Hide Gazette Layout Preview' : 'Gazette Format Preview'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('taxSummary')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5" /> Monthly VAT Summary
+              </button>
+              <button
+                type="button"
+                onClick={() => openNewInvoice(undefined, true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-xs font-black shadow-xs transition cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" /> + New Tax Invoice
+              </button>
+            </div>
+          </div>
+
+          {/* LIVE GAZETTE SPECIMEN FORMAT COMPARISON PREVIEW */}
+          {showTaxSpecimenPreview && (
+            <div className="rounded-2xl border-2 border-slate-900 bg-slate-100 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <div>
+                  <h4 className="text-xs font-black uppercase tracking-wider text-slate-900">
+                    Gazette Extraordinary No. 2481/22 (Annexure I — EOG 03-0219) Layout Preview
+                  </h4>
+                  <p className="text-[11px] text-slate-600">
+                    {taxInvoicesOnly.length > 0
+                      ? `Showing live preview for ${sampleSpecimenInvoice.invoiceNumber}`
+                      : 'Sample live preview with DINUSHA EMBROIDERY INTERNATIONAL (PVT) LTD particulars'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDoc({ kind: 'INVOICE', data: sampleSpecimenInvoice })}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-[11px] font-bold hover:bg-slate-800 cursor-pointer"
+                >
+                  Open Full Print / PDF Preview
+                </button>
+              </div>
+              <div className="max-w-[794px] mx-auto shadow-lg border border-slate-300 bg-white">
+                <GazetteTaxInvoicePreview inv={sampleSpecimenInvoice} />
+              </div>
+            </div>
+          )}
+
+          {/* TAX INVOICES SPLIT-VIEW OR TABLE */}
+          {previewDoc?.kind === 'INVOICE' &&
+          (previewDoc.data.isTaxInvoice || isGazetteTaxInvoiceNo(previewDoc.data.invoiceNumber)) ? (
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+              <div className="xl:col-span-4 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+                <div className="px-4 py-3 bg-violet-50 border-b border-violet-200 flex items-center justify-between">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-violet-900">
+                    Tax Invoices ({filteredTaxInvoices.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDoc(null)}
+                    className="text-[11px] font-bold text-violet-800 hover:underline cursor-pointer"
+                  >
+                    Full Table View
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-100 max-h-[calc(100vh-14.5rem)] overflow-y-auto scrollbar-thin">
+                  {filteredTaxInvoices.length > 0 ? (
+                    filteredTaxInvoices.map((inv) => {
+                      const isSelected = previewDoc.data.id === inv.id;
+                      const calc = computeTaxInvoiceBreakdownLkr(inv);
+                      return (
+                        <button
+                          key={inv.id}
+                          type="button"
+                          onClick={() => setPreviewDoc({ kind: 'INVOICE', data: inv })}
+                          className={`w-full text-left p-3.5 transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-violet-50 border-l-4 border-l-violet-700'
+                              : 'hover:bg-slate-50 border-l-4 border-l-transparent'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-extrabold text-xs text-slate-900 truncate">
+                                {inv.companyName || inv.customerName}
+                              </div>
+                              <div className="flex items-center gap-1.5 mt-0.5 text-[11px]">
+                                <span className="font-mono font-bold text-violet-800">
+                                  {inv.invoiceNumber}
+                                </span>
+                                <span className="text-slate-300">•</span>
+                                <span className="text-slate-500">{inv.invoiceDate}</span>
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                                Purchaser TIN: {inv.customerTaxNo || 'Missing'}
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <div className="font-black text-xs text-slate-900 tabular-nums">
+                                {formatMoney(calc.totalInclVatLkr, 'LKR')}
+                              </div>
+                              <div className="text-[10px] font-bold text-violet-700 tabular-nums">
+                                VAT: {formatMoney(calc.vatAmountLkr, 'LKR')}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="p-6 text-center text-xs text-slate-400">
+                      No matching Tax Invoices.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="xl:col-span-8">
+                <DocumentPreviewModal
+                  inline
+                  doc={previewDoc}
+                  isPaidLocked={isInvoicePaid(previewDoc.data)}
+                  isEditApproved={hasApprovedInvoiceEdit(previewDoc.data)}
+                  isSuperAdmin={userRole === 'SUPER_ADMIN'}
+                  onClose={() => setPreviewDoc(null)}
+                  onEdit={() => openEditInvoice(previewDoc.data)}
+                  onRecordPayment={handleRecordInvoicePayment}
+                  onVoidPayment={handleVoidInvoicePayment}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+              <div tabIndex={0} role="region" aria-label="Tax Invoices Table" className="overflow-x-auto">
+                <table className="w-full text-left text-xs whitespace-nowrap">
+                  <thead className="bg-violet-50/70 text-violet-950 uppercase text-[10px] font-extrabold border-b border-violet-200">
+                    <tr>
+                      <th className="p-3.5">Date</th>
+                      <th className="p-3.5">Tax Invoice No.</th>
+                      <th className="p-3.5">Purchaser (Customer)</th>
+                      <th className="p-3.5">Purchaser TIN</th>
+                      <th className="p-3.5">Status</th>
+                      <th className="p-3.5 text-right">Supply (LKR)</th>
+                      <th className="p-3.5 text-right">VAT 18% (LKR)</th>
+                      <th className="p-3.5 text-right">Total Incl. VAT (LKR)</th>
+                      <th className="p-3.5 text-center">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredTaxInvoices.length > 0 ? (
+                      filteredTaxInvoices.map((inv) => {
+                        const calc = computeTaxInvoiceBreakdownLkr(inv);
+                        return (
+                          <tr
+                            key={inv.id}
+                            onClick={() => setPreviewDoc({ kind: 'INVOICE', data: inv })}
+                            className="hover:bg-violet-50/40 transition-colors cursor-pointer"
+                          >
+                            <td className="p-3.5 text-slate-600 font-medium">{inv.invoiceDate}</td>
+                            <td className="p-3.5 font-mono font-extrabold text-violet-800 hover:underline">
+                              {inv.invoiceNumber}
+                            </td>
+                            <td className="p-3.5 font-bold text-slate-900">
+                              <div>{inv.companyName || inv.customerName}</div>
+                              {calc.isForeign && (
+                                <span className="text-[10px] font-semibold text-blue-700">
+                                  {calc.currency} {calc.totalForeign.toLocaleString(undefined, { minimumFractionDigits: 2 })} @ {calc.fx.toFixed(2)}
+                                </span>
+                              )}
+                            </td>
+                            <td className="p-3.5 font-mono font-bold text-slate-700">
+                              {inv.customerTaxNo || '—'}
+                            </td>
+                            <td className="p-3.5">
+                              <span
+                                className={`px-2 py-0.5 rounded-full font-extrabold text-[10px] ${
+                                  isInvoicePaid(inv)
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : inv.amountPaid > 0
+                                    ? 'bg-blue-100 text-blue-800'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {isInvoicePaid(inv) ? 'PAID' : inv.status}
+                              </span>
+                            </td>
+                            <td className="p-3.5 text-right font-semibold text-slate-700 tabular-nums">
+                              {formatMoney(calc.totalValueSupplyLkr, 'LKR')}
+                            </td>
+                            <td className="p-3.5 text-right font-bold text-violet-800 tabular-nums">
+                              {formatMoney(calc.vatAmountLkr, 'LKR')}
+                            </td>
+                            <td className="p-3.5 text-right font-black text-slate-900 tabular-nums">
+                              {formatMoney(calc.totalInclVatLkr, 'LKR')}
+                            </td>
+                            <td
+                              className="p-3.5 text-center"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewDoc({ kind: 'INVOICE', data: inv })}
+                                  className="px-2.5 py-1 rounded-lg bg-violet-100 hover:bg-violet-200 text-violet-900 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Eye className="w-3 h-3" /> Gazette Sheet
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditInvoice(inv)}
+                                  className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" /> Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Delete tax invoice"
+                                  onClick={() => handleDeleteInvoice(inv)}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    ) : (
+                      <tr>
+                        <td colSpan={9} className="p-8 text-center text-slate-500">
+                          No Gazette Tax Invoices found yet. Click{' '}
+                          <button
+                            type="button"
+                            onClick={() => openNewInvoice(undefined, true)}
+                            className="font-black text-violet-700 hover:underline cursor-pointer"
+                          >
+                            + New Tax Invoice
+                          </button>{' '}
+                          to issue{' '}
+                          <span className="font-mono font-bold">
+                            {getNextTaxInvoiceNumber(todayIso)}
+                          </span>
+                          , or click <strong>Gazette Format Preview</strong> above to inspect the official sheet layout.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* =========================================================
           TAB 2: ALL QUOTES
       ========================================================= */}
       {activeTab === 'quotes' && (
@@ -2353,19 +3285,36 @@ export function QuotationsManagement({
       ========================================================= */}
       {activeTab === 'customers' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs h-fit space-y-4">
+          <div
+            className={`bg-white p-5 rounded-2xl shadow-xs h-fit space-y-4 border ${
+              editingCustomerTarget
+                ? 'border-indigo-400 ring-2 ring-indigo-100'
+                : 'border-slate-200/90'
+            }`}
+          >
             <div className="flex items-center justify-between">
               <h3 className="font-extrabold text-xs uppercase text-slate-600 flex items-center gap-2">
-                <Users className="w-4 h-4 text-[#1c39bb]" /> Register Customer
+                <Users className="w-4 h-4 text-[#1c39bb]" />{' '}
+                {editingCustomerTarget ? 'Edit Customer' : 'Register Customer'}
               </h3>
-              {onOpenCustomerRegistration && (
+              {editingCustomerTarget ? (
                 <button
                   type="button"
-                  onClick={onOpenCustomerRegistration}
-                  className="text-[11px] font-bold text-[#1c39bb] hover:underline cursor-pointer"
+                  onClick={resetCustomerForm}
+                  className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
                 >
-                  Open Partner Companies →
+                  Cancel Edit
                 </button>
+              ) : (
+                onOpenCustomerRegistration && (
+                  <button
+                    type="button"
+                    onClick={onOpenCustomerRegistration}
+                    className="text-[11px] font-bold text-[#1c39bb] hover:underline cursor-pointer"
+                  >
+                    Open Partner Companies →
+                  </button>
+                )
               )}
             </div>
             <form onSubmit={handleAddCustomer} className="space-y-3">
@@ -2423,12 +3372,103 @@ export function QuotationsManagement({
                   className="w-full p-2 rounded-xl border border-slate-300 bg-slate-50 text-xs outline-none focus:bg-white focus:border-blue-600"
                 />
               </div>
-              <button
-                type="submit"
-                className="w-full py-2.5 rounded-xl bg-[#132ea0] hover:bg-[#002d62] text-white text-xs font-bold transition cursor-pointer"
-              >
-                Save Customer
-              </button>
+
+              {/* Conditional Gazette 2481/22 Tax Customer Section */}
+              <div className="rounded-xl border border-violet-200 bg-violet-50/60 p-3 space-y-2.5">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newCustIsTax}
+                    onChange={(e) => setNewCustIsTax(e.target.checked)}
+                    className="rounded text-violet-600"
+                  />
+                  <span className="text-[11px] font-black text-violet-900">
+                    Tax Invoice Customer (VAT / IRD Registered)
+                  </span>
+                </label>
+
+                {newCustIsTax ? (
+                  <div className="space-y-2 pt-1 border-t border-violet-200/70">
+                    <div>
+                      <label className="block text-[10px] font-extrabold text-violet-800 uppercase mb-0.5">
+                        Purchaser 9-Digit TIN *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={9}
+                        value={newCustTaxTin}
+                        onChange={(e) => setNewCustTaxTin(normalizeTin9(e.target.value))}
+                        placeholder="9 digits e.g. 114000000"
+                        className="w-full p-2 rounded-lg border border-violet-300 bg-white text-xs font-mono font-bold outline-none focus:border-violet-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-violet-800 uppercase mb-0.5">
+                        Registered Tax Legal Name
+                      </label>
+                      <input
+                        type="text"
+                        value={newCustTaxLegalName}
+                        onChange={(e) => setNewCustTaxLegalName(e.target.value)}
+                        placeholder={newCustCompany || newCustName || 'Legal Name on VAT Cert'}
+                        className="w-full p-2 rounded-lg border border-violet-300 bg-white text-xs font-semibold outline-none focus:border-violet-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-violet-800 uppercase mb-0.5">
+                        Registered Tax Address
+                      </label>
+                      <input
+                        type="text"
+                        value={newCustTaxAddress}
+                        onChange={(e) => setNewCustTaxAddress(e.target.value)}
+                        placeholder={newCustAddress || 'Tax invoice billing address'}
+                        className="w-full p-2 rounded-lg border border-violet-300 bg-white text-xs outline-none focus:border-violet-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-violet-800 uppercase mb-0.5">
+                        Tax Contact Telephone
+                      </label>
+                      <input
+                        type="text"
+                        value={newCustTaxPhone}
+                        onChange={(e) => setNewCustTaxPhone(e.target.value)}
+                        placeholder={newCustPhone || '011xxxxxxx'}
+                        className="w-full p-2 rounded-lg border border-violet-300 bg-white text-xs outline-none focus:border-violet-600"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[10px] text-slate-500">
+                    Leave unchecked for Normal (Non-Tax) Commercial Invoice customers.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={savingCustomerForm}
+                  className="flex-1 py-2.5 rounded-xl bg-[#132ea0] hover:bg-[#002d62] text-white text-xs font-bold transition cursor-pointer disabled:opacity-60"
+                >
+                  {savingCustomerForm
+                    ? 'Saving...'
+                    : editingCustomerTarget
+                    ? 'Update Customer'
+                    : 'Save Customer'}
+                </button>
+                {editingCustomerTarget && (
+                  <button
+                    type="button"
+                    onClick={resetCustomerForm}
+                    className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
             </form>
           </div>
 
@@ -2442,10 +3482,11 @@ export function QuotationsManagement({
                   <tr>
                     <th className="p-3">Name</th>
                     <th className="p-3">Company Name</th>
+                    <th className="p-3">Tax Profile (TIN)</th>
                     <th className="p-3">Email</th>
                     <th className="p-3">Work Phone</th>
                     <th className="p-3 text-right">Receivables</th>
-                    <th className="p-3 text-center">Statement</th>
+                    <th className="p-3 text-center">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -2458,6 +3499,26 @@ export function QuotationsManagement({
                         <tr key={c.id} className="hover:bg-slate-50">
                           <td className="p-3 font-bold text-[#1c39bb]">{c.customerName}</td>
                           <td className="p-3 text-slate-700 font-semibold">{c.companyName}</td>
+                          <td className="p-3">
+                            <div className="flex items-center gap-2">
+                              {c.isTaxCustomer ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-violet-100 text-violet-900 font-mono text-[10px] font-extrabold">
+                                  TAX • TIN: {c.taxTin || 'Missing'}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10px] font-bold">
+                                  Normal (Non-Tax)
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => openCustomerTaxSetupModal(c)}
+                                className="px-2 py-0.5 rounded-md border border-violet-200 bg-white hover:bg-violet-50 text-violet-700 text-[10px] font-bold transition cursor-pointer"
+                              >
+                                {c.isTaxCustomer ? 'Edit Tax' : 'Mark Tax'}
+                              </button>
+                            </div>
+                          </td>
                           <td className="p-3 text-slate-500">{c.email || '—'}</td>
                           <td className="p-3 text-slate-500">{c.phone || '—'}</td>
                           <td className="p-3 text-right font-black text-slate-900 tabular-nums">
@@ -2472,20 +3533,29 @@ export function QuotationsManagement({
                             )}
                           </td>
                           <td className="p-3 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadCustomerStatementPdf(c)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-blue-100 text-slate-700 hover:text-blue-800 text-[11px] font-bold transition cursor-pointer"
-                            >
-                              <Download className="w-3 h-3" /> Statement PDF
-                            </button>
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => startEditCustomer(c)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] font-bold transition cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" /> Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadCustomerStatementPdf(c)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-blue-100 text-slate-700 hover:text-blue-800 text-[11px] font-bold transition cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" /> Statement PDF
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
                     })
                   ) : (
                     <tr>
-                      <td colSpan={6} className="p-6 text-center text-slate-400">
+                      <td colSpan={7} className="p-6 text-center text-slate-400">
                         No customers yet. Add a customer on the left or in Production Management.
                       </td>
                     </tr>
@@ -2776,6 +3846,147 @@ export function QuotationsManagement({
       )}
 
       {/* =========================================================
+          TAB 6: MONTHLY TAX SUMMARY & GAZETTE COMPLIANCE (VAT)
+      ========================================================= */}
+      {activeTab === 'taxSummary' && (
+        <MonthlyVatSummaryTab
+          invoices={invoices}
+          supplierProfile={supplierTaxProfile}
+          onSupplierProfileSaved={(next) => {
+            setSupplierTaxProfile(next);
+            if (isTaxInvoice && !supplierTaxNo) {
+              setSupplierTaxNo(next.supplierTin);
+            }
+          }}
+          inputVatRecords={inputVatRecords}
+          onInputVatAdded={(rec) =>
+            setInputVatRecords((prev) => [rec, ...prev.filter((r) => r.id !== rec.id)])
+          }
+          onInputVatDeleted={(id) =>
+            setInputVatRecords((prev) => prev.filter((r) => r.id !== id))
+          }
+          onPreviewInvoice={(inv) => setPreviewDoc({ kind: 'INVOICE', data: inv })}
+          notify={notify}
+        />
+      )}
+
+      {/* =========================================================
+          CUSTOMER TAX PROFILE SETUP MODAL (GAZETTE 2481/22)
+      ========================================================= */}
+      {editingCustTaxTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveCustomerTaxSetupModal}
+            className="w-full max-w-md rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden"
+          >
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-black tracking-tight">Customer Tax Profile Setup</h3>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  {editingCustTaxTarget.companyName || editingCustTaxTarget.customerName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingCustTaxTarget(null)}
+                className="p-1.5 rounded-xl bg-white/10 hover:bg-rose-600 text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <label className="flex items-center gap-2.5 p-3 rounded-xl border border-violet-200 bg-violet-50/70 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={custModalIsTax}
+                  onChange={(e) => setCustModalIsTax(e.target.checked)}
+                  className="rounded text-violet-600"
+                />
+                <span className="text-xs font-black text-violet-950">
+                  Tax Invoice Customer (VAT / IRD Gazette 2481/22)
+                </span>
+              </label>
+
+              {custModalIsTax ? (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-extrabold text-violet-800 uppercase mb-1">
+                      Purchaser 9-Digit TIN *
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={9}
+                      required={custModalIsTax}
+                      value={custModalTin}
+                      onChange={(e) => setCustModalTin(normalizeTin9(e.target.value))}
+                      placeholder="9-digit IRD TIN e.g. 114000000"
+                      className="w-full p-2.5 rounded-xl border border-violet-300 bg-white text-xs font-mono font-bold outline-none focus:border-violet-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      VAT Registered Legal Name
+                    </label>
+                    <input
+                      type="text"
+                      value={custModalLegalName}
+                      onChange={(e) => setCustModalLegalName(e.target.value)}
+                      className="w-full p-2.5 rounded-xl border border-slate-300 text-xs font-semibold outline-none focus:border-violet-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      Registered Tax Address
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={custModalAddress}
+                      onChange={(e) => setCustModalAddress(e.target.value)}
+                      className="w-full p-2.5 rounded-xl border border-slate-300 text-xs outline-none focus:border-violet-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      Tax Contact Telephone
+                    </label>
+                    <input
+                      type="text"
+                      value={custModalPhone}
+                      onChange={(e) => setCustModalPhone(e.target.value)}
+                      className="w-full p-2.5 rounded-xl border border-slate-300 text-xs outline-none focus:border-violet-600"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  This customer will default to <strong>Normal Commercial Invoices</strong> (`INV-...`) with 0% VAT unless Tax Invoice mode is manually enabled on a specific invoice.
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingCustTaxTarget(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCustTax}
+                  className="px-5 py-2 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-xs font-black transition cursor-pointer disabled:opacity-60"
+                >
+                  {savingCustTax ? 'Saving...' : 'Save Tax Profile'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* =========================================================
           ZOHO-STYLE NEW / EDIT INVOICE & QUOTE MODAL
       ========================================================= */}
       <dialog
@@ -2861,10 +4072,43 @@ export function QuotationsManagement({
                       );
                       if (found) {
                         setCustomerId(found.id);
-                        setCompanyName(found.companyName);
-                        setBillingAddress(found.billingAddress || '');
-                        setCustomerPhone(found.phone || '');
+                        const custIsTax = Boolean(found.isTaxCustomer);
+                        setCompanyName(
+                          (custIsTax && found.taxLegalName) || found.companyName
+                        );
+                        setBillingAddress(
+                          (custIsTax && found.taxAddress) || found.billingAddress || ''
+                        );
+                        setCustomerPhone((custIsTax && found.taxPhone) || found.phone || '');
                         setCustomerEmail(found.email || '');
+
+                        if (editorKind === 'INVOICE') {
+                          setIsTaxInvoice(custIsTax);
+                          setCustomerTaxNo(custIsTax ? normalizeTin9(found.taxTin) : '');
+                          setSupplierTaxNo(
+                            custIsTax ? normalizeTin9(supplierTaxProfile.supplierTin) : ''
+                          );
+                          if (!editingId) {
+                            setDocNumber(
+                              custIsTax
+                                ? getNextTaxInvoiceNumber(docDate || todayIso)
+                                : getNextInvoiceNumber()
+                            );
+                          }
+                          const vatPct = custIsTax
+                            ? supplierTaxProfile.defaultVatRate || 18
+                            : 0;
+                          setLineItems((prev) =>
+                            prev.map((row) => {
+                              const base = (Number(row.qty) || 0) * (Number(row.rate) || 0);
+                              return {
+                                ...row,
+                                taxPercent: vatPct,
+                                amount: round2(base + (base * vatPct) / 100),
+                              };
+                            })
+                          );
+                        }
                       } else {
                         setCustomerId('');
                         setCompanyName(val);
@@ -2892,6 +4136,7 @@ export function QuotationsManagement({
                       return (
                         <option key={c.id} value={label}>
                           {label}
+                          {c.isTaxCustomer ? ` [TAX • TIN: ${c.taxTin || 'Required'}]` : ''}
                         </option>
                       );
                     })}
@@ -2984,7 +4229,21 @@ export function QuotationsManagement({
                   <input
                     type="date"
                     value={docDate}
-                    onChange={(e) => setDocDate(e.target.value)}
+                    onChange={(e) => {
+                      const nextDate = e.target.value;
+                      setDocDate(nextDate);
+                      if (!dateOfSupply || dateOfSupply === docDate) {
+                        setDateOfSupply(nextDate);
+                      }
+                      if (
+                        !editingId &&
+                        editorKind === 'INVOICE' &&
+                        isTaxInvoice &&
+                        (!docNumber.trim() || isGazetteTaxInvoiceNo(docNumber))
+                      ) {
+                        setDocNumber(getNextTaxInvoiceNumber(nextDate));
+                      }
+                    }}
                     className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs font-bold outline-none focus:border-blue-600"
                   />
                 </div>
@@ -3023,29 +4282,73 @@ export function QuotationsManagement({
                   <>
                     <div>
                       <label className="block text-[11px] font-extrabold text-violet-700 uppercase mb-1">
-                        Customer TIN / VAT Reg. No.
+                        Customer 9-Digit TIN *
                       </label>
                       <input
                         type="text"
+                        inputMode="numeric"
+                        maxLength={9}
                         value={customerTaxNo}
-                        onChange={(e) => setCustomerTaxNo(e.target.value)}
-                        placeholder="e.g. 114000000-7000"
+                        onChange={(e) => setCustomerTaxNo(normalizeTin9(e.target.value))}
+                        placeholder="9-digit IRD TIN (e.g. 114000000)"
+                        className="w-full p-2.5 rounded-xl border border-violet-300 bg-white text-xs font-mono font-bold outline-none focus:border-violet-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-extrabold text-violet-700 uppercase mb-1">
+                        Dinusha 9-Digit TIN *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={9}
+                        value={supplierTaxNo}
+                        onChange={(e) => setSupplierTaxNo(normalizeTin9(e.target.value))}
+                        placeholder="243252067"
+                        className="w-full p-2.5 rounded-xl border border-violet-300 bg-white text-xs font-mono font-bold outline-none focus:border-violet-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-extrabold text-violet-700 uppercase mb-1">
+                        Date of Supply *
+                      </label>
+                      <input
+                        type="date"
+                        value={dateOfSupply}
+                        onChange={(e) => setDateOfSupply(e.target.value)}
                         className="w-full p-2.5 rounded-xl border border-violet-300 bg-white text-xs font-bold outline-none focus:border-violet-600"
                       />
                     </div>
                     <div>
                       <label className="block text-[11px] font-extrabold text-violet-700 uppercase mb-1">
-                        Dinusha TIN / VAT Reg. No.
+                        Place of Supply
                       </label>
                       <input
                         type="text"
-                        value={supplierTaxNo}
-                        onChange={(e) => setSupplierTaxNo(e.target.value)}
-                        placeholder="Your VAT / TIN number..."
-                        className="w-full p-2.5 rounded-xl border border-violet-300 bg-white text-xs font-bold outline-none focus:border-violet-600"
+                        value={placeOfSupply}
+                        onChange={(e) => setPlaceOfSupply(e.target.value)}
+                        placeholder={supplierTaxProfile.defaultPlaceOfSupply || 'Weliweriya'}
+                        className="w-full p-2.5 rounded-xl border border-violet-300 bg-white text-xs font-semibold outline-none focus:border-violet-600"
                       />
                     </div>
                   </>
+                )}
+
+                {(isTaxInvoice || docCurrency !== 'LKR') && docCurrency !== 'LKR' && (
+                  <div>
+                    <label className="block text-[11px] font-extrabold text-amber-700 uppercase mb-1">
+                      Exchange Rate (1 {docCurrency} = LKR) {isTaxInvoice ? '*' : ''}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min={0}
+                      value={exchangeRateLkr}
+                      onChange={(e) => setExchangeRateLkr(e.target.value)}
+                      placeholder="e.g. 295.00"
+                      className="w-full p-2.5 rounded-xl border border-amber-300 bg-amber-50/50 text-xs font-black text-amber-950 outline-none focus:border-amber-600"
+                    />
+                  </div>
                 )}
 
                 <div className={isTaxInvoice ? 'md:col-span-1' : 'md:col-span-2'}>
@@ -3414,6 +4717,45 @@ export function QuotationsManagement({
                       {formatMoney(editorTotals.totalAmount, docCurrency)}
                     </span>
                   </div>
+
+                  {isTaxInvoice && docCurrency !== 'LKR' && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 space-y-1 text-[11px]">
+                      <div className="flex items-center justify-between font-extrabold text-amber-900">
+                        <span>
+                          Gazette Sec 4.1(g) LKR Conversion (1 {docCurrency} = Rs.{' '}
+                          {(parseFloat(exchangeRateLkr) || 0).toFixed(2)})
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-700">
+                        <span>Value of Supply Excl. VAT (LKR)</span>
+                        <span className="font-bold tabular-nums">
+                          Rs.{' '}
+                          {round2(
+                            Math.max(0, editorTotals.subTotal - editorTotals.discAmt + Number(shippingCharges || 0) + Number(adjustmentAmount || 0)) *
+                              (parseFloat(exchangeRateLkr) || 0)
+                          ).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-violet-800">
+                        <span>VAT Amount ({supplierTaxProfile.defaultVatRate || 18}% LKR)</span>
+                        <span className="font-bold tabular-nums">
+                          Rs.{' '}
+                          {round2(
+                            editorTotals.taxTotal * (parseFloat(exchangeRateLkr) || 0)
+                          ).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between font-black text-slate-900 pt-1 border-t border-amber-200">
+                        <span>Total Incl. VAT (LKR)</span>
+                        <span className="tabular-nums">
+                          Rs.{' '}
+                          {round2(
+                            editorTotals.totalAmount * (parseFloat(exchangeRateLkr) || 0)
+                          ).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                    </div>
+                  )}
 
                   {editorKind === 'INVOICE' && (
                     <>
