@@ -82,6 +82,7 @@ import {
   Plus,
   Receipt,
   Search,
+  Send,
   ShieldAlert,
   Trash2,
   Unlock,
@@ -307,6 +308,17 @@ export function QuotationsManagement({
   const [newItemDesc, setNewItemDesc] = useState('');
   const [newItemRate, setNewItemRate] = useState('');
   const [newItemUnit, setNewItemUnit] = useState('pcs');
+
+  // Optional Order Ref toggle & Quick-Add Item modal inside Invoice/Quote editor
+  const [customOrderRefMode, setCustomOrderRefMode] = useState(false);
+  const [quickAddItemRowIdx, setQuickAddItemRowIdx] = useState<number | null>(null);
+  const [quickItemName, setQuickItemName] = useState('');
+  const [quickItemSku, setQuickItemSku] = useState('');
+  const [quickItemDesc, setQuickItemDesc] = useState('');
+  const [quickItemRate, setQuickItemRate] = useState('');
+  const [quickItemUnit, setQuickItemUnit] = useState('pcs');
+  const [quickItemCurrency, setQuickItemCurrency] = useState<BillingCurrency>('LKR');
+  const [savingQuickItem, setSavingQuickItem] = useState(false);
 
   // Web Inquiries state
   const [webQuotations, setWebQuotations] = useState<ProductionQuotationEntity[]>(initialQuotations);
@@ -801,6 +813,8 @@ export function QuotationsManagement({
   // Open New Invoice / New Quote Editor
   const openNewInvoice = (prefillQuote?: BillingQuote, forceTaxMode?: boolean) => {
     setEditorError(null);
+    setCustomOrderRefMode(false);
+    setQuickAddItemRowIdx(null);
     setEditorKind('INVOICE');
     setEditingId(null);
 
@@ -900,6 +914,8 @@ export function QuotationsManagement({
 
   const openNewQuote = (prefillWebInquiry?: ProductionQuotationEntity) => {
     setEditorError(null);
+    setCustomOrderRefMode(false);
+    setQuickAddItemRowIdx(null);
     setEditorKind('QUOTE');
     setEditingId(null);
     setIsTaxInvoice(false);
@@ -963,6 +979,8 @@ export function QuotationsManagement({
     }
     setPreviewDoc(null);
     setEditorError(null);
+    setCustomOrderRefMode(false);
+    setQuickAddItemRowIdx(null);
     setEditorKind('INVOICE');
     setEditingId(inv.id);
     setIsTaxInvoice(Boolean(inv.isTaxInvoice));
@@ -1006,6 +1024,8 @@ export function QuotationsManagement({
   const openEditQuote = (qt: BillingQuote) => {
     setPreviewDoc(null);
     setEditorError(null);
+    setCustomOrderRefMode(false);
+    setQuickAddItemRowIdx(null);
     setEditorKind('QUOTE');
     setEditingId(qt.id);
     setIsTaxInvoice(Boolean(qt.isTaxInvoice));
@@ -1648,12 +1668,77 @@ export function QuotationsManagement({
     notify(`Downloaded statement PDF for ${cust.companyName || cust.customerName}`);
   };
 
+  const openQuickAddItemPopup = (rowIdx: number) => {
+    const row = lineItems[rowIdx];
+    setQuickAddItemRowIdx(rowIdx);
+    setQuickItemName(row?.itemName?.trim() || '');
+    setQuickItemSku(row?.styleCode?.trim() || '');
+    setQuickItemDesc(row?.description?.trim() || '');
+    setQuickItemRate(row && Number(row.rate) > 0 ? String(row.rate) : '');
+    setQuickItemUnit(row?.unit || 'pcs');
+    setQuickItemCurrency(docCurrency);
+  };
+
+  const handleSaveQuickCatalogItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (quickAddItemRowIdx === null) return;
+    const trimmedName = quickItemName.trim();
+    if (!trimmedName) return;
+
+    setSavingQuickItem(true);
+    const payload = {
+      name: trimmedName,
+      sku: quickItemSku.trim(),
+      description: quickItemDesc.trim(),
+      rate: parseFloat(quickItemRate) || 0,
+      currency: quickItemCurrency,
+      unit: quickItemUnit.trim() || 'pcs',
+    };
+    const res = await saveBillingCatalogItemAction(payload);
+    const created: BillingCatalogItem = res.data || {
+      id: `local-item-${Date.now()}`,
+      ...payload,
+      source: 'CUSTOM',
+    };
+    setCustomItems((prev) => [created, ...prev]);
+
+    const targetIdx = quickAddItemRowIdx;
+    setDocCurrency(created.currency);
+    updateLineItem(targetIdx, {
+      styleCode: created.sku || '',
+      itemName: created.name,
+      description: created.description || '',
+      unit: created.unit || 'pcs',
+      rate: created.rate,
+      currency: created.currency,
+    });
+
+    setSavingQuickItem(false);
+    setQuickAddItemRowIdx(null);
+    notify(`Item "${created.name}" added and selected on row #${targetIdx + 1}!`);
+  };
+
+  const handleMarkInvoiceAsSent = async (inv: BillingInvoice) => {
+    if (isInvoicePaid(inv) || inv.status === 'PAID' || inv.status === 'SENT') return;
+    const updated: BillingInvoice = {
+      ...inv,
+      status: 'SENT',
+    };
+    try {
+      await saveBillingInvoiceAction(updated);
+    } catch {
+      // local fallback
+    }
+    setInvoices((prev) => prev.map((i) => (i.id === inv.id ? updated : i)));
+    if (previewDoc?.kind === 'INVOICE' && previewDoc.data.id === inv.id) {
+      setPreviewDoc({ kind: 'INVOICE', data: updated });
+    }
+    notify(`Invoice ${inv.invoiceNumber} marked as SENT!`);
+  };
+
   const handleDeleteInvoice = async (inv: BillingInvoice) => {
     if (isInvoicePaid(inv)) {
-      setPreviewDoc(null);
-      setPaidInvoiceReqError(null);
-      setPaidInvoiceRequestReason('');
-      setPaidInvoiceRequestTarget({ inv, actionType: 'INVOICE_DELETE' });
+      notify('Paid invoices cannot be deleted.', 'err');
       return;
     }
     setInvoices((prev) => prev.filter((i) => i.id !== inv.id));
@@ -2562,6 +2647,7 @@ export function QuotationsManagement({
                   onEdit={() => openEditInvoice(previewDoc.data)}
                   onRecordPayment={handleRecordInvoicePayment}
                   onVoidPayment={handleVoidInvoicePayment}
+                  onMarkAsSent={handleMarkInvoiceAsSent}
                 />
               </div>
             </div>
@@ -2643,7 +2729,13 @@ export function QuotationsManagement({
                                   : ''}
                               </span>
                             ) : (
-                              <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-extrabold text-[10px]">
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full font-extrabold text-[10px] ${
+                                  inv.status === 'SENT'
+                                    ? 'bg-sky-100 text-sky-800'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
                                 {inv.status}
                               </span>
                             )}
@@ -2698,20 +2790,35 @@ export function QuotationsManagement({
                                   </>
                                 )}
                               </button>
+                              {inv.status === 'DRAFT' && !isInvoicePaid(inv) && (
+                                <button
+                                  type="button"
+                                  title="Mark Invoice as Sent"
+                                  onClick={() => handleMarkInvoiceAsSent(inv)}
+                                  className="px-2 py-1 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-900 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Send className="w-3 h-3" /> Mark Sent
+                                </button>
+                              )}
                               <button
                                 type="button"
+                                disabled={isInvoicePaid(inv)}
                                 aria-label={
                                   isInvoicePaid(inv)
-                                    ? 'Request Admin Approval to Delete Paid Invoice'
+                                    ? 'Paid invoices cannot be deleted'
                                     : 'Delete invoice'
                                 }
                                 title={
                                   isInvoicePaid(inv)
-                                    ? 'Request Admin Approval to Delete Paid Invoice'
+                                    ? 'Paid invoices cannot be deleted'
                                     : 'Delete Invoice'
                                 }
                                 onClick={() => handleDeleteInvoice(inv)}
-                                className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                className={`p-1.5 ${
+                                  isInvoicePaid(inv)
+                                    ? 'text-slate-300 cursor-not-allowed opacity-50'
+                                    : 'text-slate-400 hover:text-rose-600 cursor-pointer'
+                                }`}
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -2951,6 +3058,7 @@ export function QuotationsManagement({
                   onEdit={() => openEditInvoice(previewDoc.data)}
                   onRecordPayment={handleRecordInvoicePayment}
                   onVoidPayment={handleVoidInvoicePayment}
+                  onMarkAsSent={handleMarkInvoiceAsSent}
                 />
               </div>
             </div>
@@ -3003,6 +3111,8 @@ export function QuotationsManagement({
                                     ? 'bg-emerald-100 text-emerald-800'
                                     : inv.amountPaid > 0
                                     ? 'bg-blue-100 text-blue-800'
+                                    : inv.status === 'SENT'
+                                    ? 'bg-sky-100 text-sky-800'
                                     : 'bg-slate-100 text-slate-600'
                                 }`}
                               >
@@ -3033,15 +3143,51 @@ export function QuotationsManagement({
                                 <button
                                   type="button"
                                   onClick={() => openEditInvoice(inv)}
-                                  className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-indigo-100 text-slate-700 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                  className={`px-2 py-1 rounded-lg font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer ${
+                                    isInvoicePaid(inv) && !hasApprovedInvoiceEdit(inv)
+                                      ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200'
+                                      : 'bg-slate-100 hover:bg-indigo-100 text-slate-700'
+                                  }`}
                                 >
-                                  <Pencil className="w-3 h-3" /> Edit
+                                  {isInvoicePaid(inv) && !hasApprovedInvoiceEdit(inv) ? (
+                                    <>
+                                      <Lock className="w-3 h-3" /> Request Edit
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Pencil className="w-3 h-3" /> Edit
+                                    </>
+                                  )}
                                 </button>
+                                {inv.status === 'DRAFT' && !isInvoicePaid(inv) && (
+                                  <button
+                                    type="button"
+                                    title="Mark Tax Invoice as Sent"
+                                    onClick={() => handleMarkInvoiceAsSent(inv)}
+                                    className="px-2 py-1 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-900 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Send className="w-3 h-3" /> Mark Sent
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  aria-label="Delete tax invoice"
+                                  disabled={isInvoicePaid(inv)}
+                                  aria-label={
+                                    isInvoicePaid(inv)
+                                      ? 'Paid tax invoices cannot be deleted'
+                                      : 'Delete tax invoice'
+                                  }
+                                  title={
+                                    isInvoicePaid(inv)
+                                      ? 'Paid invoices cannot be deleted'
+                                      : 'Delete Tax Invoice'
+                                  }
                                   onClick={() => handleDeleteInvoice(inv)}
-                                  className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                  className={`p-1.5 ${
+                                    isInvoicePaid(inv)
+                                      ? 'text-slate-300 cursor-not-allowed opacity-50'
+                                      : 'text-slate-400 hover:text-rose-600 cursor-pointer'
+                                  }`}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -3996,7 +4142,7 @@ export function QuotationsManagement({
         className="m-auto w-full max-w-5xl rounded-3xl bg-white p-0 shadow-2xl border border-slate-300 backdrop:bg-slate-950/60 backdrop:backdrop-blur-xs"
       >
         {editorKind && (
-          <div className="flex flex-col max-h-[92vh]">
+          <div className="relative flex flex-col max-h-[92vh]">
             {/* MODAL HEADER */}
             <div className="bg-slate-900 text-white px-6 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800">
               <div className="flex items-center gap-3">
@@ -4159,14 +4305,30 @@ export function QuotationsManagement({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                    {editorKind === 'INVOICE' ? 'Order / Style Number' : 'Reference / Style #'}
-                  </label>
-                  {selectedCustomerStyles.length > 0 ? (
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase">
+                      {editorKind === 'INVOICE' ? 'Order / Style Number' : 'Reference / Style #'}{' '}
+                      <span className="font-semibold normal-case text-slate-400">(Optional)</span>
+                    </label>
+                    {selectedCustomerStyles.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setCustomOrderRefMode((v) => !v)}
+                        className="text-[10px] font-bold text-[#1c39bb] hover:underline cursor-pointer"
+                      >
+                        {customOrderRefMode ? 'Pick Style List' : 'Type Custom'}
+                      </button>
+                    )}
+                  </div>
+                  {selectedCustomerStyles.length > 0 && !customOrderRefMode ? (
                     <select
                       value={refOrOrderNumber}
                       onChange={(e) => {
                         const chosenCode = e.target.value;
+                        if (chosenCode === '__CUSTOM_ORDER_REF__') {
+                          setCustomOrderRefMode(true);
+                          return;
+                        }
                         setRefOrOrderNumber(chosenCode);
                         if (!chosenCode) return;
                         const matchedStyle = selectedCustomerStyles.find(
@@ -4190,7 +4352,7 @@ export function QuotationsManagement({
                       className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-900 outline-none focus:border-blue-600 cursor-pointer"
                     >
                       <option value="">
-                        — Select Style ({selectedCustomerStyles.length} Styles) —
+                        — Optional / None ({selectedCustomerStyles.length} Styles) —
                       </option>
                       {refOrOrderNumber &&
                         !selectedCustomerStyles.some(
@@ -4206,17 +4368,16 @@ export function QuotationsManagement({
                           </option>
                         );
                       })}
+                      <option value="__CUSTOM_ORDER_REF__">
+                        + Type Custom Order / PO Number...
+                      </option>
                     </select>
                   ) : (
                     <input
                       type="text"
                       value={refOrOrderNumber}
                       onChange={(e) => setRefOrOrderNumber(e.target.value)}
-                      placeholder={
-                        customerName
-                          ? 'No styles for this company — type PO / Style Code'
-                          : 'Select Customer first or type Style Code'
-                      }
+                      placeholder="Optional — type Order / PO / Style Code (or leave blank)"
                       className="w-full p-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold outline-none focus:border-blue-600"
                     />
                   )}
@@ -4427,6 +4588,10 @@ export function QuotationsManagement({
                                 aria-label="Select Production Style or Catalog Item"
                                 value=""
                                 onChange={(e) => {
+                                  if (e.target.value === '__QUICK_ADD_ITEM__') {
+                                    openQuickAddItemPopup(idx);
+                                    return;
+                                  }
                                   if (e.target.value) {
                                     handleSelectCatalogOrStyleOnRow(idx, e.target.value);
                                   }
@@ -4434,6 +4599,9 @@ export function QuotationsManagement({
                                 className="p-1.5 rounded-lg border border-slate-300 bg-slate-50 text-[11px] font-bold text-[#1c39bb] outline-none max-w-[165px] cursor-pointer"
                               >
                                 <option value="">+ Pick Style / Item</option>
+                                <option value="__QUICK_ADD_ITEM__">
+                                  + Add New Item (Quick Popup)...
+                                </option>
                                 {selectedCustomerStyles.length > 0 && (
                                   <optgroup label={`${companyName || customerName} Styles`}>
                                     {selectedCustomerStyles.map((st) => (
@@ -4462,6 +4630,14 @@ export function QuotationsManagement({
                                   ))}
                                 </optgroup>
                               </select>
+                              <button
+                                type="button"
+                                title="Create & Add New Catalog Item"
+                                onClick={() => openQuickAddItemPopup(idx)}
+                                className="px-2 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[10px] font-extrabold text-indigo-800 whitespace-nowrap cursor-pointer"
+                              >
+                                + New Item
+                              </button>
                               <input
                                 type="text"
                                 value={row.itemName}
@@ -4861,13 +5037,153 @@ export function QuotationsManagement({
                 Total Amount: <span className="font-black text-slate-950">{formatMoney(editorTotals.totalAmount, docCurrency)}</span>
               </div>
             </div>
+
+            {/* QUICK ADD ITEM POPUP INSIDE EDITOR DIALOG */}
+            {quickAddItemRowIdx !== null && (
+              <div className="absolute inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+                <form
+                  onSubmit={handleSaveQuickCatalogItem}
+                  className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden"
+                >
+                  <div className="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between">
+                    <div>
+                      <h4 className="text-sm font-black tracking-tight flex items-center gap-2">
+                        <Package className="w-4 h-4 text-emerald-400" />
+                        Add New Item (Row #{quickAddItemRowIdx + 1})
+                      </h4>
+                      <p className="text-[11px] text-slate-300 mt-0.5">
+                        Saves to Catalog &amp; auto-fills this invoice line immediately
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setQuickAddItemRowIdx(null)}
+                      className="p-1.5 rounded-lg bg-white/10 hover:bg-rose-600 text-white cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-5 space-y-3 text-xs">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                        Item Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        autoFocus
+                        value={quickItemName}
+                        onChange={(e) => setQuickItemName(e.target.value)}
+                        placeholder="e.g. Custom Chest Embroidery / Woven Label"
+                        className="w-full p-2.5 rounded-xl border border-slate-300 bg-slate-50 font-semibold outline-none focus:bg-white focus:border-blue-600"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          SKU / Reference Code
+                        </label>
+                        <input
+                          type="text"
+                          value={quickItemSku}
+                          onChange={(e) => setQuickItemSku(e.target.value)}
+                          placeholder="e.g. EMB-L01"
+                          className="w-full p-2.5 rounded-xl border border-slate-300 bg-slate-50 font-semibold outline-none focus:bg-white focus:border-blue-600"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Unit
+                        </label>
+                        <input
+                          type="text"
+                          value={quickItemUnit}
+                          onChange={(e) => setQuickItemUnit(e.target.value)}
+                          placeholder="pcs"
+                          className="w-full p-2.5 rounded-xl border border-slate-300 bg-slate-50 font-semibold outline-none focus:bg-white focus:border-blue-600"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Currency
+                        </label>
+                        <select
+                          value={quickItemCurrency}
+                          onChange={(e) =>
+                            setQuickItemCurrency(normalizeBillingCurrency(e.target.value))
+                          }
+                          className="w-full p-2.5 rounded-xl border border-slate-300 bg-slate-50 font-bold outline-none focus:bg-white focus:border-blue-600"
+                        >
+                          <option value="LKR">LKR</option>
+                          <option value="USD">USD</option>
+                          <option value="EUR">EUR</option>
+                          <option value="GBP">GBP</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Rate ({quickItemCurrency}) *
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min={0}
+                          required
+                          value={quickItemRate}
+                          onChange={(e) => setQuickItemRate(e.target.value)}
+                          placeholder="0.00"
+                          className="w-full p-2.5 rounded-xl border border-slate-300 bg-slate-50 font-black outline-none focus:bg-white focus:border-blue-600"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                        Description
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={quickItemDesc}
+                        onChange={(e) => setQuickItemDesc(e.target.value)}
+                        placeholder="Optional item specification..."
+                        className="w-full p-2.5 rounded-xl border border-slate-300 bg-slate-50 outline-none focus:bg-white focus:border-blue-600"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setQuickAddItemRowIdx(null)}
+                        className="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 font-bold hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingQuickItem}
+                        className="px-4 py-2 rounded-xl bg-[#132ea0] hover:bg-[#002d62] text-white font-black cursor-pointer disabled:opacity-60"
+                      >
+                        {savingQuickItem ? 'Saving...' : 'Save & Use Item'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            )}
           </div>
         )}
       </dialog>
 
-      {/* FALLBACK DOCUMENT VIEWER MODAL (Only outside Invoices/Quotes split-view) */}
+      {/* FALLBACK DOCUMENT VIEWER MODAL (Only outside Invoices/Tax Invoices/Quotes split-view) */}
       {previewDoc &&
         !(activeTab === 'invoices' && previewDoc.kind === 'INVOICE') &&
+        !(
+          activeTab === 'taxInvoices' &&
+          previewDoc.kind === 'INVOICE' &&
+          (previewDoc.data.isTaxInvoice || isGazetteTaxInvoiceNo(previewDoc.data.invoiceNumber))
+        ) &&
         !(activeTab === 'quotes' && previewDoc.kind === 'QUOTE') && (
           <DocumentPreviewModal
             doc={previewDoc}
@@ -4887,6 +5203,8 @@ export function QuotationsManagement({
               openNewInvoice(qt);
             }}
             onRecordPayment={handleRecordInvoicePayment}
+            onVoidPayment={handleVoidInvoicePayment}
+            onMarkAsSent={handleMarkInvoiceAsSent}
           />
         )}
 
@@ -4912,7 +5230,7 @@ export function QuotationsManagement({
                     Paid Invoice Locked — Admin Approval Required
                   </h3>
                   <p className="text-xs text-amber-200/90 mt-0.5">
-                    Paid invoices cannot be modified or deleted without Admin approval
+                    Paid invoices cannot be deleted and require Admin approval to modify
                   </p>
                 </div>
               </div>
@@ -4960,39 +5278,10 @@ export function QuotationsManagement({
 
               <div>
                 <span className="block font-bold text-slate-700 mb-1.5">
-                  Requested Action *
+                  Requested Action
                 </span>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPaidInvoiceRequestTarget((prev) =>
-                        prev ? { ...prev, actionType: 'INVOICE_EDIT' } : null
-                      )
-                    }
-                    className={`py-2 px-3 rounded-xl font-bold border transition cursor-pointer ${
-                      paidInvoiceRequestTarget.actionType === 'INVOICE_EDIT'
-                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    Unlock to Update / Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPaidInvoiceRequestTarget((prev) =>
-                        prev ? { ...prev, actionType: 'INVOICE_DELETE' } : null
-                      )
-                    }
-                    className={`py-2 px-3 rounded-xl font-bold border transition cursor-pointer ${
-                      paidInvoiceRequestTarget.actionType === 'INVOICE_DELETE'
-                        ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
-                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    Delete Paid Invoice
-                  </button>
+                <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 font-bold">
+                  Unlock to Update / Edit Paid Invoice (Paid invoices cannot be deleted)
                 </div>
               </div>
 

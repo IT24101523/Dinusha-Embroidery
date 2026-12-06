@@ -1066,6 +1066,19 @@ export async function deleteBillingDocumentAction(
 
   if (id.startsWith('local-') || id.startsWith('cloud-')) {
     const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
+    if (table === 'billing_invoices' && store.cloudReady) {
+      const target = (store.data.invoices || []).find((inv) => inv.id === id);
+      const wasPaidCloud =
+        target &&
+        (target.status === 'PAID' ||
+          (Number(target.totalAmount) > 0 && Number(target.balanceDue) <= 0));
+      if (wasPaidCloud) {
+        return {
+          success: false,
+          error: 'Paid invoices cannot be deleted.',
+        };
+      }
+    }
     if (store.cloudReady) {
       await writeCloudLedger(BILLING_CLOUD_KEY, {
         customers:
@@ -1101,32 +1114,11 @@ export async function deleteBillingDocumentAction(
       (existingInv.status === 'PAID' ||
         (Number(existingInv.total_amount) > 0 && Number(existingInv.balance_due) <= 0));
 
-    if (wasPaid && auth.session.role !== 'SUPER_ADMIN') {
-      const { data: approvalRows } = await supabaseAdmin
-        .from('erp_audit_logs')
-        .select('id, action, metadata')
-        .eq('module', 'APPROVAL_REQUEST')
-        .eq('action', 'APPROVED')
-        .limit(100);
-
-      const hasApprovedDelete = (approvalRows || []).some((row) => {
-        const meta =
-          row.metadata && typeof row.metadata === 'object'
-            ? (row.metadata as Record<string, unknown>)
-            : {};
-        return (
-          meta.requestKind === 'INVOICE_DELETE' &&
-          (meta.invoiceId === id || meta.invoiceNumber === existingInv.invoice_number)
-        );
-      });
-
-      if (!hasApprovedDelete) {
-        return {
-          success: false,
-          error:
-            'Paid invoices cannot be deleted without Admin Approval. Please submit a Delete Request to Admin.',
-        };
-      }
+    if (wasPaid) {
+      return {
+        success: false,
+        error: 'Paid invoices cannot be deleted.',
+      };
     }
   }
 

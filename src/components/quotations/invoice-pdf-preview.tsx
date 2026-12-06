@@ -13,6 +13,7 @@ import {
   Loader2,
   Lock,
   Printer,
+  Send,
   Unlock,
   X,
 } from 'lucide-react';
@@ -47,6 +48,7 @@ interface DocumentPreviewModalProps {
   onConvertToInvoice?: (quote: BillingQuote) => void;
   onRecordPayment?: (invoice: BillingInvoice, payment: NewInvoicePaymentInput) => void;
   onVoidPayment?: (invoice: BillingInvoice, paymentId: string, reason: string) => void;
+  onMarkAsSent?: (invoice: BillingInvoice) => void;
 }
 
 function formatMoney(val: number, currency = 'LKR'): string {
@@ -83,6 +85,7 @@ export function DocumentPreviewModal({
   onConvertToInvoice,
   onRecordPayment,
   onVoidPayment,
+  onMarkAsSent,
 }: DocumentPreviewModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const printAreaRef = useRef<HTMLDivElement>(null);
@@ -717,9 +720,33 @@ export function DocumentPreviewModal({
             <h2 id="doc-preview-title" className="text-sm sm:text-base font-black tracking-tight truncate">
               {docNumber} — {item.customerName}
             </h2>
+            {isInvoice && inv && !isPaidLocked && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase shrink-0 ${
+                  inv.status === 'SENT'
+                    ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                    : inv.status === 'PARTIAL'
+                    ? 'bg-blue-500/25 text-blue-200 border border-blue-400/40'
+                    : 'bg-white/10 text-slate-300 border border-white/15'
+                }`}
+              >
+                {inv.status}
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {isInvoice && inv && onMarkAsSent && inv.status === 'DRAFT' && !isPaidLocked && (
+              <button
+                type="button"
+                onClick={() => onMarkAsSent(inv)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-black transition cursor-pointer shadow-xs"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Mark as Sent
+              </button>
+            )}
+
             {isInvoice && onRecordPayment && inv!.balanceDue > 0 && (
               <button
                 type="button"
