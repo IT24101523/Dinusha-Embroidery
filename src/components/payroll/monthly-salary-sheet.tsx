@@ -86,6 +86,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
         gradeAllow: acc.gradeAllow + r.gradeAllow,
         attAllow: acc.attAllow + r.attAllow,
         transAllow: acc.transAllow + r.transAllow,
+        nightAllow: acc.nightAllow + (r.nightAllow || 0),
         otHours: acc.otHours + r.otHours,
         otAmt: acc.otAmt + r.otAmt,
         sotHours: acc.sotHours + r.sotHours,
@@ -102,6 +103,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
         gradeAllow: 0,
         attAllow: 0,
         transAllow: 0,
+        nightAllow: 0,
         otHours: 0,
         otAmt: 0,
         sotHours: 0,
@@ -124,6 +126,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
       'Allowance (Grade)': r.gradeAllow,
       'Att All': r.attAllow,
       'Transport Allowance': r.transAllow,
+      'Night Allowance': r.nightAllow || 0,
       'Over Hour': r.otHours,
       Over: r.otAmt,
       'SP H': r.sotHours,
@@ -147,6 +150,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
       'Allowance (Grade)': '',
       'Att All': '',
       'Transport Allowance': '',
+      'Night Allowance': '',
       'Over Hour': '',
       Over: '',
       'SP H': '',
@@ -356,7 +360,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
           __html: `
             @page {
               size: A4 landscape;
-              margin: 5mm;
+              margin: 4mm;
             }
             @media print {
               html, body {
@@ -365,6 +369,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
                 color: black !important;
                 margin: 0 !important;
                 padding: 0 !important;
+                font-family: Arial, Helvetica, sans-serif !important;
                 -webkit-print-color-adjust: exact !important;
                 print-color-adjust: exact !important;
               }
@@ -382,35 +387,46 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
               }
               .salary-sheet-table {
                 width: 100% !important;
-                table-layout: fixed !important;
+                table-layout: auto !important;
                 border-collapse: collapse !important;
+                font-family: Arial, Helvetica, sans-serif !important;
+                font-variant-numeric: lining-nums tabular-nums !important;
               }
               .salary-sheet-table th {
-                font-size: 6.8pt !important;
-                padding: 2px 1px !important;
-                line-height: 1.1 !important;
+                font-size: 6pt !important;
+                padding: 2px 2px !important;
+                line-height: 1.15 !important;
                 background-color: #f1f5f9 !important;
                 -webkit-print-color-adjust: exact !important;
               }
               .salary-sheet-table td {
-                font-size: 7.2pt !important;
-                padding: 2px 1px !important;
-                line-height: 1.1 !important;
+                font-size: 6.5pt !important;
+                padding: 2px 2.5px !important;
+                line-height: 1.15 !important;
+                white-space: nowrap !important;
+              }
+              .salary-sheet-table td.col-name {
+                max-width: 28mm !important;
+                overflow: hidden !important;
+                text-overflow: ellipsis !important;
+              }
+              .salary-sheet-table td.col-sign {
+                min-width: 16mm !important;
               }
               .salary-sheet-header h1 {
-                font-size: 14pt !important;
+                font-size: 13pt !important;
                 margin-bottom: 1px !important;
               }
               .salary-sheet-header h2 {
-                font-size: 9.5pt !important;
+                font-size: 9pt !important;
                 margin-bottom: 1px !important;
               }
               .salary-sheet-header h3 {
-                font-size: 11pt !important;
+                font-size: 10.5pt !important;
                 margin-bottom: 1px !important;
               }
               .salary-sheet-header h4 {
-                font-size: 9.5pt !important;
+                font-size: 9pt !important;
                 margin-bottom: 4px !important;
               }
             }
@@ -429,45 +445,48 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
           </h4>
         </div>
 
-        {/* Master Table - 19 printable columns + inline on-screen Payment Status column */}
-        <table className="salary-sheet-table w-full text-left border-collapse border border-black text-[10px] leading-tight table-auto print:table-fixed">
+        {/* Master Table - 20 printable columns + inline on-screen Payment Status column */}
+        <table className="salary-sheet-table w-full text-left border-collapse border border-black text-[10px] leading-tight table-auto">
           <thead>
             <tr className="bg-slate-100 text-black font-bold border-b border-black text-center">
-              <th className="border border-black py-1 px-0.5 w-[3%]">NO</th>
-              <th className="border border-black py-1 px-1 text-left w-[12%]">Name</th>
-              <th className="border border-black py-1 px-0.5 w-[5.5%]">Basic+Bud</th>
-              <th className="border border-black py-1 px-0.5 w-[5.5%]">
+              <th className="border border-black py-1 px-1 whitespace-nowrap">NO</th>
+              <th className="border border-black py-1 px-1 text-left">Name</th>
+              <th className="border border-black py-1 px-1">Basic+Bud</th>
+              <th className="border border-black py-1 px-1">
                 Allowance <br />(Production)
               </th>
-              <th className="border border-black py-1 px-0.5 w-[5.5%]">
+              <th className="border border-black py-1 px-1">
                 Allowance <br />(Grade)
               </th>
-              <th className="border border-black py-1 px-0.5 w-[4.5%]">Att All</th>
-              <th className="border border-black py-1 px-0.5 w-[5%]">
+              <th className="border border-black py-1 px-1">Att All</th>
+              <th className="border border-black py-1 px-1">
                 Transport <br />Allowance
               </th>
-              <th className="border border-black py-1 px-0.5 w-[4.5%]">Over Hour</th>
-              <th className="border border-black py-1 px-0.5 w-[5%]">Over</th>
-              <th className="border border-black py-1 px-0.5 w-[4%]">SP H</th>
-              <th className="border border-black py-1 px-0.5 w-[4.5%]">Sp O.T</th>
-              <th className="border border-black py-1 px-0.5 w-[6%]">Gross sal</th>
-              <th className="border border-black py-1 px-0.5 w-[5%]">EPF 8%</th>
-              <th className="border border-black py-1 px-0.5 w-[4.5%]">Late& Early(mm)</th>
-              <th className="border border-black py-1 px-0.5 w-[5%]">Late & Early</th>
-              <th className="border border-black py-1 px-0.5 w-[4%]">No Pay Hours</th>
-              <th className="border border-black py-1 px-0.5 w-[5%]">No Pay</th>
-              <th className="border border-black py-1 px-0.5 w-[6.5%] font-black">Net Sal</th>
-              <th className="border border-black py-1 px-1 w-[10%]">Sign</th>
+              <th className="border border-black py-1 px-1">
+                Night <br />Allowance
+              </th>
+              <th className="border border-black py-1 px-1">Over <br />Hour</th>
+              <th className="border border-black py-1 px-1">Over</th>
+              <th className="border border-black py-1 px-1">SP H</th>
+              <th className="border border-black py-1 px-1">Sp O.T</th>
+              <th className="border border-black py-1 px-1">Gross sal</th>
+              <th className="border border-black py-1 px-1">EPF 8%</th>
+              <th className="border border-black py-1 px-1">Late &amp; <br />Early(mm)</th>
+              <th className="border border-black py-1 px-1">Late &amp; <br />Early</th>
+              <th className="border border-black py-1 px-1">No Pay <br />Hours</th>
+              <th className="border border-black py-1 px-1">No Pay</th>
+              <th className="border border-black py-1 px-1 font-black">Net Sal</th>
+              <th className="border border-black py-1 px-2">Sign</th>
               <th className="border border-black py-1 px-2 text-center print:hidden whitespace-nowrap">
                 Salary Status
               </th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-black font-mono text-[9.5px]">
+          <tbody className="divide-y divide-black font-sans [font-variant-numeric:lining-nums_tabular-nums] text-[10px]">
             {rows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={20}
+                  colSpan={21}
                   className="border border-black py-10 px-4 text-center font-sans text-xs text-slate-600 bg-slate-50/70"
                 >
                   {loading
@@ -485,39 +504,44 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
                     key={r.employeeId}
                     className={isPaid ? 'bg-emerald-50/25 hover:bg-emerald-50/40' : 'hover:bg-slate-50'}
                   >
-                    <td className="border border-black py-0.5 px-0.5 text-center font-bold">
-                      {isNonEpfEmployee(r) ? 'Non-EPF' : r.epfNo}
+                    <td className="border border-black py-0.5 px-1 text-center font-bold whitespace-nowrap">
+                      {isNonEpfEmployee(r) ? (
+                        <span className="text-[9px] print:text-[6pt] tracking-tight">Non-EPF</span>
+                      ) : (
+                        r.epfNo
+                      )}
                     </td>
                     <td
-                      className="border border-black py-0.5 px-1 font-sans font-medium text-left truncate"
+                      className="col-name border border-black py-0.5 px-1 font-sans font-medium text-left truncate max-w-[140px] whitespace-nowrap"
                       title={r.name}
                     >
                       {r.name}
                     </td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.basic)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.prodAllow)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.gradeAllow)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.attAllow)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.transAllow)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-center font-semibold">
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.basic)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.prodAllow)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.gradeAllow)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.attAllow)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.transAllow)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.nightAllow || 0)}</td>
+                    <td className="border border-black py-0.5 px-1 text-center font-semibold whitespace-nowrap">
                       {r.otHours.toFixed(2)}
                     </td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.otAmt)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-center">{r.sotHours.toFixed(2)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.sotAmt)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right font-bold bg-amber-50/30">
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.otAmt)}</td>
+                    <td className="border border-black py-0.5 px-1 text-center whitespace-nowrap">{r.sotHours.toFixed(2)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.sotAmt)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right font-bold bg-amber-50/30 whitespace-nowrap">
                       {formatLkr(r.gross)}
                     </td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.epf8)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-center">{r.lateHours.toFixed(2)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.lateDeduction)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-center">{r.unpaidDays.toFixed(2)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right">{formatLkr(r.unpaidDeduction)}</td>
-                    <td className="border border-black py-0.5 px-0.5 text-right font-black text-black bg-emerald-50/40 text-[10px]">
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.epf8)}</td>
+                    <td className="border border-black py-0.5 px-1 text-center whitespace-nowrap">{r.lateHours.toFixed(2)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.lateDeduction)}</td>
+                    <td className="border border-black py-0.5 px-1 text-center whitespace-nowrap">{r.unpaidDays.toFixed(2)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.unpaidDeduction)}</td>
+                    <td className="border border-black py-0.5 px-1 text-right font-black text-black bg-emerald-50/40 whitespace-nowrap">
                       {formatLkr(r.net)}
                     </td>
-                    <td className="border border-black py-0.5 px-1"></td>
-                    <td className="border border-black py-1 px-1.5 text-center font-sans print:hidden whitespace-nowrap">
+                    <td className="col-sign border border-black py-0.5 px-2"></td>
+                    <td className="border border-black py-0.5 px-1.5 text-center font-sans print:hidden whitespace-nowrap">
                       {isPaid ? (
                         <div className="inline-flex items-center gap-1.5">
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold">
@@ -560,7 +584,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
 
             {/* Bottom Total Summary Row - Only Net Sal total shown */}
             <tr className="bg-slate-200 font-bold border-t-2 border-black text-black text-[9.5px]">
-              <td colSpan={17} className="border border-black py-1.5 px-2 text-right font-black uppercase tracking-wider">
+              <td colSpan={18} className="border border-black py-1.5 px-2 text-right font-black uppercase tracking-wider">
                 TOTAL NET SALARY ({rows.length} Calculated)
               </td>
               <td className="border border-black py-1.5 px-0.5 text-right font-black text-emerald-950 bg-emerald-100/60 text-[10.5px]">
