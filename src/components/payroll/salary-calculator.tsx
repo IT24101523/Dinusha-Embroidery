@@ -14,6 +14,7 @@ import {
   calculateSalaryForEmployee,
   calculateAttendanceAllowance,
   ANNUAL_LEAVE_QUOTA_DAYS,
+  SATURDAY_ABSENT_HOURS,
 } from '@/modules/payroll/domain/calculator';
 import {
   saveMonthlySalaryAction,
@@ -102,6 +103,7 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
 
   const [lateHours, setLateHours] = useState<number>(0);
   const [unpaidDays, setUnpaidDays] = useState<number>(0);
+  const [saturdayAbsentCount, setSaturdayAbsentCount] = useState<number>(0);
   const [advance, setAdvance] = useState<number>(0);
 
   const [loading, setLoading] = useState(false);
@@ -214,7 +216,10 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
           typeof d.annualLeaveDays === 'number' ? d.annualLeaveDays : leaveMap[month] || 0
         );
         setLateHours(d.lateHours);
-        setUnpaidDays(d.unpaidDays);
+        setUnpaidDays(
+          typeof d.weekdayUnpaidDays === 'number' ? d.weekdayUnpaidDays : d.unpaidDays
+        );
+        setSaturdayAbsentCount(d.saturdayAbsentCount || 0);
         setAdvance(d.advance);
         setRecordStatus((d.status as 'DRAFT' | 'APPROVED' | 'PAID') || 'APPROVED');
       } else {
@@ -239,6 +244,7 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
         setAnnualLeaveDays(leaveMap[month] || 0);
         setLateHours(0);
         setUnpaidDays(0);
+        setSaturdayAbsentCount(0);
         setAdvance(0);
       }
     }
@@ -281,7 +287,19 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
     100,
     Math.round((totalAnnualLeaveUsedThisYear / ANNUAL_LEAVE_QUOTA_DAYS) * 100)
   );
-  const totalLeaveAndAbsentDays = Number((unpaidDays + annualLeaveDays).toFixed(2));
+  const saturdayAbsentHours = Number((saturdayAbsentCount * SATURDAY_ABSENT_HOURS).toFixed(2));
+  const unpaidHours = Number((unpaidDays * 8).toFixed(2));
+  const totalNoPayHours = Number((unpaidHours + saturdayAbsentHours).toFixed(2));
+  const totalNoPayDays = Number((totalNoPayHours / 8).toFixed(2));
+  const satEffectiveDays =
+    saturdayAbsentHours >= SATURDAY_ABSENT_HOURS
+      ? Math.max(1, saturdayAbsentCount)
+      : Number((saturdayAbsentHours / 8).toFixed(2));
+  const weekdayEffectiveDays =
+    unpaidHours >= SATURDAY_ABSENT_HOURS && unpaidDays < 1 ? 1 : unpaidDays;
+  const totalLeaveAndAbsentDays = Number(
+    (weekdayEffectiveDays + satEffectiveDays + annualLeaveDays).toFixed(2)
+  );
 
   const handleAnnualLeaveChange = (rawVal: string | number) => {
     const str = String(rawVal).trim();
@@ -325,13 +343,25 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
 
   const isPaidLocked = recordStatus === 'PAID';
   const isExistingRecord = recordStatus !== null && recordStatus !== 'PAID';
-  const isAllowanceLocked = unpaidDays > 6;
+  const isAllowanceLocked = totalNoPayHours > 48;
   const attAllow = isAllowanceLocked
     ? 0
-    : calculateAttendanceAllowance(unpaidDays, annualLeaveDays, lateHours);
+    : calculateAttendanceAllowance(
+        unpaidDays,
+        annualLeaveDays,
+        lateHours,
+        saturdayAbsentCount
+      );
   const inputsDisabled = isAllowanceLocked || isPaidLocked;
-  const unpaidHours = Number((unpaidDays * 8).toFixed(2));
-  const unpaidThresholdPct = Math.min(100, Math.round((unpaidDays / 6) * 100));
+  const unpaidThresholdPct = Math.min(100, Math.round((totalNoPayHours / 48) * 100));
+  const hourlyDeductionRate =
+    currentEmployee && currentEmployee.basicSalary > 0
+      ? currentEmployee.basicSalary / 208
+      : 0;
+  const weekdayUnpaidDeduction = Number((unpaidHours * hourlyDeductionRate).toFixed(2));
+  const saturdayAbsentDeduction = Number(
+    (saturdayAbsentHours * hourlyDeductionRate).toFixed(2)
+  );
 
   const formatLkr2 = (num: number) =>
     (num || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -359,6 +389,7 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
       annualLeaveDays,
       lateHours,
       unpaidDays,
+      saturdayAbsentCount,
       advance,
     };
 
@@ -381,6 +412,7 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
     annualLeaveDays,
     lateHours,
     unpaidDays,
+    saturdayAbsentCount,
     advance,
   ]);
 
@@ -418,6 +450,7 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
       annualLeaveDays,
       lateHours,
       unpaidDays,
+      saturdayAbsentCount,
       advance,
     };
 
@@ -1076,7 +1109,9 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
                       : attAllow === 2500
                       ? lateHours >= 12 && totalLeaveAndAbsentDays < 1
                         ? `Late ${lateHours}h (≥12h) • Half`
-                        : `${totalLeaveAndAbsentDays}d Absent • Half`
+                        : saturdayAbsentCount >= 1
+                        ? `${saturdayAbsentCount} Sat (${saturdayAbsentHours}h) • Half`
+                        : `${totalLeaveAndAbsentDays}d (≥5.5h) Absent • Half`
                       : lateHours >= 28 && totalLeaveAndAbsentDays < 2
                       ? `Late ${lateHours}h (≥28h) • None`
                       : `${totalLeaveAndAbsentDays}d Absent • None`}
@@ -1093,7 +1128,7 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
                 >
                   <span>LKR {attAllow.toLocaleString()}</span>
                   <span className="text-[10px] font-sans font-medium opacity-75">
-                    Leave: 1d+=2.5k, 2d+=0 | Late: 12h+=2.5k, 28h+=0
+                    Leave: 1d+/Sat(5.5h)=2.5k, 2d+=0 | Late: 12h+=2.5k, 28h+=0
                   </span>
                 </div>
               </div>
@@ -1427,59 +1462,146 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
                 </div>
               </div>
 
-              <div className="p-2 rounded-lg bg-rose-50/50 border border-rose-200/90 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-bold text-slate-800">Unpaid Leave / Absents</label>
-                  {calculation && calculation.unpaidDeduction > 0 && (
-                    <span className="text-[10px] font-mono font-bold text-rose-600">
-                      -LKR {calculation.unpaidDeduction.toLocaleString()}
-                    </span>
-                  )}
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[10px] font-medium text-slate-600 mb-0.5">
-                      Days
+              <div className="p-2 rounded-lg bg-rose-50/50 border border-rose-200/90 space-y-2">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] font-bold text-slate-800">
+                      Unpaid Leave / Absents
                     </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={26}
-                      step="any"
-                      disabled={isPaidLocked}
-                      value={Number(unpaidDays.toFixed(4))}
-                      onChange={(e) => setUnpaidDays(clampNumber(e.target.value, 0, 26))}
-                      className="w-full px-2 py-1 text-xs font-mono border border-slate-300 rounded-md focus:outline-hidden focus:ring-2 focus:ring-rose-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
-                    />
+                    {weekdayUnpaidDeduction > 0 && (
+                      <span className="text-[10px] font-mono font-bold text-rose-600">
+                        -LKR {weekdayUnpaidDeduction.toLocaleString()}
+                      </span>
+                    )}
                   </div>
-                  <div>
-                    <label className="block text-[10px] font-medium text-slate-600 mb-0.5">
-                      Hours
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={208}
-                      step="any"
-                      disabled={isPaidLocked}
-                      value={unpaidHours}
-                      onChange={(e) => {
-                        const hrs = clampNumber(e.target.value, 0, 208);
-                        setUnpaidDays(Math.min(26, Number((hrs / 8).toFixed(6))));
-                      }}
-                      className="w-full px-2 py-1 text-xs font-mono border border-slate-300 rounded-md focus:outline-hidden focus:ring-2 focus:ring-rose-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
-                    />
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-medium text-slate-600 mb-0.5">
+                        Days
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={26}
+                        step="any"
+                        disabled={isPaidLocked}
+                        value={Number(unpaidDays.toFixed(4))}
+                        onChange={(e) => setUnpaidDays(clampNumber(e.target.value, 0, 26))}
+                        className="w-full px-2 py-1 text-xs font-mono border border-slate-300 rounded-md focus:outline-hidden focus:ring-2 focus:ring-rose-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-medium text-slate-600 mb-0.5">
+                        Hours
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={208}
+                        step="any"
+                        disabled={isPaidLocked}
+                        value={unpaidHours}
+                        onChange={(e) => {
+                          const hrs = clampNumber(e.target.value, 0, 208);
+                          setUnpaidDays(Math.min(26, Number((hrs / 8).toFixed(6))));
+                        }}
+                        className="w-full px-2 py-1 text-xs font-mono border border-slate-300 rounded-md focus:outline-hidden focus:ring-2 focus:ring-rose-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+                      />
+                    </div>
                   </div>
                 </div>
 
-                {/* 6-Day (48h) Lock Threshold Meter */}
+                {/* Saturday Absent (1 Saturday = 5.5 Hours; reduces Attendance Allowance >= 5.5h) */}
+                <div className="p-2 rounded-md bg-amber-50/70 border border-amber-200/90 space-y-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="text-[11px] font-bold text-amber-950">
+                      Saturday Absent (5.5h/Sat)
+                    </label>
+                    {saturdayAbsentDeduction > 0 && (
+                      <span className="text-[10px] font-mono font-bold text-rose-600">
+                        -LKR {saturdayAbsentDeduction.toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-medium text-amber-900 mb-0.5">
+                        Saturdays
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={6}
+                        step={0.5}
+                        disabled={isPaidLocked}
+                        value={saturdayAbsentCount}
+                        onChange={(e) =>
+                          setSaturdayAbsentCount(clampNumber(e.target.value, 0, 6))
+                        }
+                        className="w-full px-2 py-1 text-xs font-mono font-bold border border-amber-300 rounded-md focus:outline-hidden focus:ring-2 focus:ring-amber-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-medium text-amber-900 mb-0.5">
+                        Hours (5.5h)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={33}
+                        step={0.5}
+                        disabled={isPaidLocked}
+                        value={saturdayAbsentHours}
+                        onChange={(e) => {
+                          const hrs = clampNumber(e.target.value, 0, 33);
+                          setSaturdayAbsentCount(
+                            Math.min(6, Number((hrs / SATURDAY_ABSENT_HOURS).toFixed(4)))
+                          );
+                        }}
+                        className="w-full px-2 py-1 text-xs font-mono border border-amber-300 rounded-md focus:outline-hidden focus:ring-2 focus:ring-amber-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-1 pt-0.5">
+                    <div className="flex items-center gap-1">
+                      {[0, 1, 2].map((cnt) => (
+                        <button
+                          key={cnt}
+                          type="button"
+                          disabled={isPaidLocked}
+                          onClick={() => setSaturdayAbsentCount(cnt)}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer disabled:opacity-40 ${
+                            saturdayAbsentCount === cnt
+                              ? 'bg-amber-600 text-white border-amber-600'
+                              : 'bg-white hover:bg-amber-100 text-amber-900 border-amber-200'
+                          }`}
+                        >
+                          {cnt} Sat
+                        </button>
+                      ))}
+                    </div>
+                    <span className="text-[9px] font-semibold text-amber-800">
+                      ≥ 5.5h cuts Att. Allow.
+                    </span>
+                  </div>
+                </div>
+
+                {/* Combined No-Pay Hours & 6-Day (48h) Lock Threshold Meter */}
                 <div className="space-y-0.5">
+                  <div className="flex items-center justify-between text-[10px] font-bold text-slate-700">
+                    <span>Total No-Pay Hours: {totalNoPayHours.toFixed(2)}h</span>
+                    <span className="font-mono text-rose-700">
+                      {calculation && calculation.unpaidDeduction > 0
+                        ? `-LKR ${calculation.unpaidDeduction.toLocaleString()}`
+                        : ''}
+                    </span>
+                  </div>
                   <div className="h-1 w-full rounded-full bg-rose-100 overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
                         isAllowanceLocked
                           ? 'bg-rose-600'
-                          : unpaidDays >= 4
+                          : totalNoPayHours >= 32
                           ? 'bg-amber-500'
                           : 'bg-emerald-500'
                       }`}
@@ -1487,7 +1609,7 @@ export function SalaryCalculator({ employees, selectedEmployeeId }: SalaryCalcul
                     />
                   </div>
                   <span className="text-[9px] text-slate-500 block">
-                    6 Days (48h) limit before Allowances lock (26d / 208h base)
+                    6 Days (48h) limit before Allowances lock ({totalNoPayDays}d / 26d base)
                   </span>
                 </div>
               </div>

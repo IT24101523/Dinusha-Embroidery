@@ -60,18 +60,115 @@ export async function fetchEmployeeAnnualLeaveByYearAction(
   }
 }
 
+async function persistSaturdayAbsentMeta(
+  input: MonthlySalaryInputData,
+  epfNo: number,
+  breakdown: PayrollCalculationBreakdown
+) {
+  await recordAuditLog({
+    module: 'EMPLOYEE_SATURDAY_ABSENT',
+    action: `${input.employeeId}::${input.month}`,
+    summary: `No-Pay breakdown for EPF #${epfNo} (${input.month}): Weekday ${input.unpaidDays}d + Sat ${input.saturdayAbsentCount} (${breakdown.saturdayAbsentHours || 0}h) = ${breakdown.unpaidHours || 0}h`,
+    metadata: {
+      employeeId: input.employeeId,
+      epfNo,
+      month: input.month,
+      weekdayUnpaidDays: input.unpaidDays,
+      saturdayAbsentCount: input.saturdayAbsentCount,
+      saturdayAbsentHours: breakdown.saturdayAbsentHours || 0,
+      unpaidHours: breakdown.unpaidHours || 0,
+    },
+  });
+}
+
+async function fetchSaturdayAbsentMetaByMonth(
+  month: string,
+  employeeId?: string
+): Promise<
+  Record<
+    string,
+    {
+      weekdayUnpaidDays: number;
+      saturdayAbsentCount: number;
+      saturdayAbsentHours: number;
+      unpaidHours: number;
+    }
+  >
+> {
+  try {
+    let query = supabaseAdmin
+      .from('erp_audit_logs')
+      .select('action, metadata, created_at')
+      .eq('module', 'EMPLOYEE_SATURDAY_ABSENT')
+      .order('created_at', { ascending: true })
+      .limit(500);
+
+    if (employeeId) {
+      query = query.eq('action', `${employeeId}::${month}`);
+    }
+
+    const { data, error } = await query;
+    if (error || !data) return {};
+
+    const out: Record<
+      string,
+      {
+        weekdayUnpaidDays: number;
+        saturdayAbsentCount: number;
+        saturdayAbsentHours: number;
+        unpaidHours: number;
+      }
+    > = {};
+
+    data.forEach((row) => {
+      const meta =
+        row.metadata && typeof row.metadata === 'object'
+          ? (row.metadata as Record<string, unknown>)
+          : {};
+      const rowEmpId = String(meta.employeeId || '');
+      const rowMonth = String(meta.month || '');
+      if (!rowEmpId || rowMonth !== month) return;
+      out[rowEmpId] = {
+        weekdayUnpaidDays: Math.max(0, Number(meta.weekdayUnpaidDays) || 0),
+        saturdayAbsentCount: Math.max(0, Number(meta.saturdayAbsentCount) || 0),
+        saturdayAbsentHours: Math.max(0, Number(meta.saturdayAbsentHours) || 0),
+        unpaidHours: Math.max(0, Number(meta.unpaidHours) || 0),
+      };
+    });
+
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export async function fetchSalaryRecordAction(
   employeeId: string,
   month: string
 ): Promise<{ success: boolean; data?: PayrollCalculationBreakdown | null; error?: string }> {
   try {
     const year = extractYearFromMonthLabel(month);
-    const [record, leaveRes] = await Promise.all([
+    const [record, leaveRes, satMap] = await Promise.all([
       payrollRepository.getRecordByEmployeeAndMonth(employeeId, month),
       fetchEmployeeAnnualLeaveByYearAction(employeeId, year),
+      fetchSaturdayAbsentMetaByMonth(month, employeeId),
     ]);
-    if (record && leaveRes.leaveByMonth && typeof leaveRes.leaveByMonth[month] === 'number') {
-      record.annualLeaveDays = leaveRes.leaveByMonth[month];
+    if (record) {
+      if (leaveRes.leaveByMonth && typeof leaveRes.leaveByMonth[month] === 'number') {
+        record.annualLeaveDays = leaveRes.leaveByMonth[month];
+      }
+      const satMeta = satMap[employeeId];
+      if (satMeta) {
+        record.weekdayUnpaidDays = satMeta.weekdayUnpaidDays;
+        record.saturdayAbsentCount = satMeta.saturdayAbsentCount;
+        record.saturdayAbsentHours = satMeta.saturdayAbsentHours;
+        record.unpaidHours = satMeta.unpaidHours;
+      } else {
+        record.weekdayUnpaidDays = record.unpaidDays;
+        record.saturdayAbsentCount = 0;
+        record.saturdayAbsentHours = 0;
+        record.unpaidHours = Number((record.unpaidDays * 8).toFixed(2));
+      }
     }
     return { success: true, data: record };
   } catch (err) {
@@ -143,6 +240,9 @@ export async function saveMonthlySalaryAction(
         annualLeaveDays: requestedAnnualLeave,
       },
     });
+
+    // Persist Saturday Absent breakdown & total unpaid hours alongside annual leave
+    await persistSaturdayAbsentMeta(validated, employee.epfNo, breakdown);
 
     await recordAuditLog({
       module: 'Payroll',
@@ -217,6 +317,7 @@ export async function updateSalaryPaymentStatusAction(input: {
         status: 'PAID',
       };
       await payrollRepository.savePayrollRecord(breakdown);
+      await persistSaturdayAbsentMeta(validated, employee.epfNo, breakdown);
       savedRecord = breakdown;
     } else if (existing) {
       savedRecord = await payrollRepository.updateRecordStatus(
@@ -236,6 +337,7 @@ export async function updateSalaryPaymentStatusAction(input: {
         status: 'PAID',
       };
       await payrollRepository.savePayrollRecord(breakdown);
+      await persistSaturdayAbsentMeta(defaultValidated, employee.epfNo, breakdown);
       savedRecord = breakdown;
     }
 
@@ -251,8 +353,30 @@ export async function fetchMonthlyRecordsAction(
   month: string
 ): Promise<{ success: boolean; data?: PayrollCalculationBreakdown[]; error?: string }> {
   try {
-    const records = await payrollRepository.getRecordsByMonth(month);
-    return { success: true, data: records };
+    const [records, satMap] = await Promise.all([
+      payrollRepository.getRecordsByMonth(month),
+      fetchSaturdayAbsentMetaByMonth(month),
+    ]);
+    const hydrated = records.map((r) => {
+      const satMeta = satMap[r.employeeId];
+      if (satMeta) {
+        return {
+          ...r,
+          weekdayUnpaidDays: satMeta.weekdayUnpaidDays,
+          saturdayAbsentCount: satMeta.saturdayAbsentCount,
+          saturdayAbsentHours: satMeta.saturdayAbsentHours,
+          unpaidHours: satMeta.unpaidHours,
+        };
+      }
+      return {
+        ...r,
+        weekdayUnpaidDays: r.unpaidDays,
+        saturdayAbsentCount: 0,
+        saturdayAbsentHours: 0,
+        unpaidHours: Number((r.unpaidDays * 8).toFixed(2)),
+      };
+    });
+    return { success: true, data: hydrated };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to fetch monthly records';
     return { success: false, error: message };

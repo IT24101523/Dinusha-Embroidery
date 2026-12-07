@@ -117,6 +117,11 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
     );
   }, [rows]);
 
+  const getNoPayHours = (r: PayrollCalculationBreakdown) =>
+    typeof r.unpaidHours === 'number'
+      ? r.unpaidHours
+      : Number((r.unpaidDays * 8).toFixed(2));
+
   const handleExportExcel = () => {
     const excelData: Record<string, unknown>[] = rows.map((r) => ({
       NO: isNonEpfEmployee(r) ? 'Non-EPF' : r.epfNo,
@@ -135,7 +140,7 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
       'EPF 8%': r.epf8,
       'Late& Early(mm)': r.lateHours,
       'Late & Early': r.lateDeduction,
-      'No Pay Hours': r.unpaidDays,
+      'No Pay Hours': getNoPayHours(r),
       'No Pay': r.unpaidDeduction,
       'Net Sal': r.net,
       Sign: '',
@@ -535,7 +540,9 @@ export function MonthlySalarySheet({ employees }: MonthlySalarySheetProps) {
                     <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.epf8)}</td>
                     <td className="border border-black py-0.5 px-1 text-center whitespace-nowrap">{r.lateHours.toFixed(2)}</td>
                     <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.lateDeduction)}</td>
-                    <td className="border border-black py-0.5 px-1 text-center whitespace-nowrap">{r.unpaidDays.toFixed(2)}</td>
+                    <td className="border border-black py-0.5 px-1 text-center whitespace-nowrap">
+                      {getNoPayHours(r).toFixed(2)}
+                    </td>
                     <td className="border border-black py-0.5 px-1 text-right whitespace-nowrap">{formatLkr(r.unpaidDeduction)}</td>
                     <td className="border border-black py-0.5 px-1 text-right font-black text-black bg-emerald-50/40 whitespace-nowrap">
                       {formatLkr(r.net)}

@@ -253,6 +253,11 @@ export const monthlySalaryInputSchema = z.object({
     .min(0, 'Unpaid days cannot be negative')
     .max(26, 'Unpaid days cannot exceed 26 working days (208 hours)')
     .default(0),
+  saturdayAbsentCount: z.coerce
+    .number()
+    .min(0, 'Saturday absent count cannot be negative')
+    .max(6, 'Saturday absent count cannot exceed 6 Saturdays/month')
+    .default(0),
   advance: z.coerce
     .number()
     .min(0, 'Salary advance cannot be negative')

@@ -69,6 +69,7 @@ export interface MonthlySalaryInput {
   checkingAllow?: number; // Trimmer/Checker allowance
   // Deductions & Leave
   annualLeaveDays?: number; // Paid annual leave (max 14 days/year; reduces Attendance Allowance)
+  saturdayAbsentCount?: number; // Number of Saturday absents (1 Saturday = 5.5 hrs)
   lateHours?: number;
   unpaidDays?: number;
   advance?: number;
@@ -115,6 +116,10 @@ export interface PayrollCalculationBreakdown {
   // Deductions & Leave
   epf8: number;
   annualLeaveDays?: number;
+  saturdayAbsentCount?: number;
+  saturdayAbsentHours?: number;
+  weekdayUnpaidDays?: number;
+  unpaidHours?: number;
   lateHours: number;
   lateDeduction: number;
   unpaidDays: number;
