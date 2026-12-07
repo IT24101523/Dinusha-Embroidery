@@ -14,6 +14,7 @@ import {
   saveNonEpfEmployeeAction,
   fetchRemovedEmployeesAction,
   restoreEmployeeAction,
+  permanentlyDeleteEmployeeAction,
 } from '@/actions/employees';
 import { DeleteEmployeeModal } from './delete-employee-modal';
 import {
@@ -152,6 +153,8 @@ export function EmployeeCrud({
   const [employees, setEmployees] = useState<EmployeeEntity[]>(initialEmployees);
   const [removedEmployees, setRemovedEmployees] = useState<EmployeeEntity[]>([]);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [confirmPermanentId, setConfirmPermanentId] = useState<string | null>(null);
+  const [permanentDeletingId, setPermanentDeletingId] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<'directory' | 'nonEpf' | 'form' | 'removed'>(
     externalSubTab || 'directory'
   );
@@ -387,19 +390,41 @@ export function EmployeeCrud({
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleDeleteSuccess = () => {
+  const handleDeleteSuccess = (wasPermanent?: boolean) => {
     if (!employeeToDelete) return;
     const removedName = employeeToDelete.fullName;
+    const removedEpf = employeeToDelete.epfNo;
     const next = employees.filter((e) => e.id !== employeeToDelete.id);
     setEmployees(next);
     loadRemovedEmployees();
     setStatusMsg({
       type: 'success',
-      text: `Employee "${removedName}" has been removed with documented reason.`,
+      text: wasPermanent
+        ? `Employee "${removedName}" (EPF #${removedEpf}) has been permanently deleted from database.`
+        : `Employee "${removedName}" has been moved to Former / Removed Staff archive.`,
     });
     if (editingId === employeeToDelete.id) resetForm();
     if (onEmployeesChange) onEmployeesChange(next);
     setEmployeeToDelete(null);
+  };
+
+  const handlePermanentDeleteFromArchive = async (emp: EmployeeEntity) => {
+    setPermanentDeletingId(emp.id);
+    const res = await permanentlyDeleteEmployeeAction(emp.id);
+    setPermanentDeletingId(null);
+    setConfirmPermanentId(null);
+    if (res.success) {
+      setRemovedEmployees((prev) => prev.filter((item) => item.id !== emp.id));
+      setStatusMsg({
+        type: 'success',
+        text: `Permanently deleted "${emp.fullName}" (EPF #${emp.epfNo}). EPF #${emp.epfNo} & NIC are now free to register again.`,
+      });
+    } else {
+      setStatusMsg({
+        type: 'error',
+        text: res.error || 'Failed to permanently delete employee.',
+      });
+    }
   };
 
   const handleRestoreEmployee = async (emp: EmployeeEntity) => {
@@ -1860,15 +1885,46 @@ export function EmployeeCrud({
                         )}
                       </td>
                       <td className="p-3.5 text-center">
-                        <button
-                          type="button"
-                          disabled={restoringId === emp.id}
-                          onClick={() => handleRestoreEmployee(emp)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition cursor-pointer disabled:opacity-50"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          {restoringId === emp.id ? 'Restoring...' : 'Restore to Active'}
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={restoringId === emp.id || permanentDeletingId === emp.id}
+                            onClick={() => handleRestoreEmployee(emp)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition cursor-pointer disabled:opacity-50"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            {restoringId === emp.id ? 'Restoring...' : 'Restore to Active'}
+                          </button>
+                          {confirmPermanentId === emp.id ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={permanentDeletingId === emp.id}
+                                onClick={() => handlePermanentDeleteFromArchive(emp)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-black transition cursor-pointer disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                {permanentDeletingId === emp.id ? 'Deleting...' : 'Confirm Delete'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmPermanentId(null)}
+                                className="px-2 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmPermanentId(emp.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 text-[11px] font-bold transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete Forever
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))

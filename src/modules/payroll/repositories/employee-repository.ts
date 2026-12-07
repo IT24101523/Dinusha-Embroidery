@@ -43,6 +43,33 @@ export class EmployeeRepository {
   }
 
   async createEmployee(payload: EmployeeFormData): Promise<EmployeeEntity> {
+    const normalizedNic = (payload.nic || '').trim().toUpperCase();
+    const { data: existingByEpfOrNic } = await supabaseAdmin
+      .from('employees')
+      .select('id, epf_no, nic, full_name, is_active')
+      .or(`epf_no.eq.${payload.epfNo},nic.eq.${normalizedNic}`);
+
+    if (existingByEpfOrNic && existingByEpfOrNic.length > 0) {
+      const epfConflict = existingByEpfOrNic.find((r) => Number(r.epf_no) === payload.epfNo);
+      const nicConflict = existingByEpfOrNic.find(
+        (r) => String(r.nic || '').trim().toUpperCase() === normalizedNic
+      );
+      const hit = epfConflict || nicConflict;
+      if (hit) {
+        const label = epfConflict
+          ? `EPF No #${payload.epfNo}`
+          : `NIC ${normalizedNic}`;
+        if (!hit.is_active) {
+          throw new Error(
+            `${label} is still held by removed employee "${hit.full_name}" in the "Former / Removed Staff" archive. Open "Former / Removed Staff" and click "Delete Forever" (or "Restore") to free ${label}.`
+          );
+        }
+        throw new Error(
+          `${label} is already registered to active employee "${hit.full_name}".`
+        );
+      }
+    }
+
     const { data, error } = await supabaseAdmin
       .from('employees')
       .insert([

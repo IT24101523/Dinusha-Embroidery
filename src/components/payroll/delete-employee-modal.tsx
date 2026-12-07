@@ -9,7 +9,7 @@ interface DeleteEmployeeModalProps {
   employee: EmployeeEntity;
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (wasPermanent?: boolean) => void;
 }
 
 const DELETION_REASONS = [
@@ -31,6 +31,7 @@ export function DeleteEmployeeModal({
 }: DeleteEmployeeModalProps) {
   const [reason, setReason] = useState<string>(DELETION_REASONS[0]);
   const [notes, setNotes] = useState<string>('');
+  const [deleteMode, setDeleteMode] = useState<'permanent' | 'archive'>('permanent');
   const [confirmed, setConfirmed] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -90,11 +91,12 @@ export function DeleteEmployeeModal({
     setLoading(true);
     setErrorMsg(null);
 
-    const res = await deleteEmployeeAction(employee.id, reason, notes);
+    const isPermanent = deleteMode === 'permanent';
+    const res = await deleteEmployeeAction(employee.id, reason, notes, isPermanent);
     setLoading(false);
 
     if (res.success) {
-      onSuccess();
+      onSuccess(isPermanent);
       onClose();
     } else {
       setErrorMsg(res.error || 'Failed to remove employee.');
@@ -181,6 +183,45 @@ export function DeleteEmployeeModal({
             </div>
           )}
 
+          {/* Removal Type Choice: Permanent Delete vs Archive */}
+          <div className="space-y-1.5">
+            <span className="block text-xs font-bold text-slate-700">Delete Action *</span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteMode('permanent')}
+                className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                  deleteMode === 'permanent'
+                    ? 'border-rose-600 bg-rose-50 ring-2 ring-rose-200'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
+              >
+                <div className="text-xs font-black text-rose-900">
+                  Permanently Delete Completely
+                </div>
+                <div className="text-[10px] text-rose-700 mt-0.5 leading-snug">
+                  Deletes from database &amp; frees EPF #{employee.epfNo} &amp; NIC immediately
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeleteMode('archive')}
+                className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                  deleteMode === 'archive'
+                    ? 'border-slate-800 bg-slate-100 ring-2 ring-slate-200'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
+              >
+                <div className="text-xs font-black text-slate-900">
+                  Archive to Former Staff Only
+                </div>
+                <div className="text-[10px] text-slate-600 mt-0.5 leading-snug">
+                  Keeps record in Former Staff Archive (EPF #{employee.epfNo} stays reserved)
+                </div>
+              </button>
+            </div>
+          </div>
+
           {/* Reason Selection */}
           <div className="space-y-1.5">
             <label
@@ -257,7 +298,9 @@ export function DeleteEmployeeModal({
             ) : (
               <Trash2 className="w-3.5 h-3.5" />
             )}
-            Confirm & Remove Employee
+            {deleteMode === 'permanent'
+              ? 'Permanently Delete Employee'
+              : 'Move to Former Staff Archive'}
           </button>
         </div>
       </div>

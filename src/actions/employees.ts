@@ -123,14 +123,19 @@ export async function saveNonEpfEmployeeAction(
 export async function deleteEmployeeAction(
   id: string,
   reason: string,
-  notes?: string
+  notes?: string,
+  permanent = false
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    await employeeRepository.deleteEmployeeWithReason(id, reason, notes);
+    if (permanent) {
+      await employeeRepository.permanentlyDeleteEmployee(id);
+    } else {
+      await employeeRepository.deleteEmployeeWithReason(id, reason, notes);
+    }
     await recordAuditLog({
       module: 'Employees',
-      action: 'DELETE',
-      summary: `Removed employee ID ${id} (Reason: ${reason}).`,
+      action: permanent ? 'PERMANENT_DELETE' : 'DELETE',
+      summary: `${permanent ? 'Permanently deleted' : 'Archived'} employee ID ${id} (Reason: ${reason}).`,
     });
     revalidatePath('/payroll');
     revalidatePath('/erp');
@@ -138,6 +143,26 @@ export async function deleteEmployeeAction(
     return { success: true };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to delete employee';
+    return { success: false, error: message };
+  }
+}
+
+export async function permanentlyDeleteEmployeeAction(
+  id: string
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    await employeeRepository.permanentlyDeleteEmployee(id);
+    await recordAuditLog({
+      module: 'Employees',
+      action: 'PERMANENT_DELETE',
+      summary: `Permanently deleted former employee ID ${id} from database.`,
+    });
+    revalidatePath('/payroll');
+    revalidatePath('/erp');
+    revalidatePath('/');
+    return { success: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to permanently delete employee';
     return { success: false, error: message };
   }
 }
