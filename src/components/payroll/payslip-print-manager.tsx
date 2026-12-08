@@ -8,6 +8,7 @@ import {
 } from '@/modules/payroll/domain/entities';
 import { fetchMonthlyRecordsAction } from '@/actions/payroll';
 import { PayrollMonthSelect, useSharedPayrollMonth } from './payroll-month-select';
+import { downloadPayslipsA4Pdf } from './payslip-pdf-utils';
 import {
   Printer,
   Calendar,
@@ -16,6 +17,8 @@ import {
   Scissors,
   Search,
   FileText,
+  Download,
+  Loader2,
 } from 'lucide-react';
 
 interface PayslipPrintManagerProps {
@@ -28,6 +31,7 @@ export function PayslipPrintManager({ employees }: PayslipPrintManagerProps) {
   const [savedRecords, setSavedRecords] = useState<Record<string, PayrollCalculationBreakdown>>({});
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [, setLoading] = useState<boolean>(false);
+  const [downloadingPdf, setDownloadingPdf] = useState<boolean>(false);
 
   // Load saved monthly records from database whenever month changes
   useEffect(() => {
@@ -105,6 +109,16 @@ export function PayslipPrintManager({ employees }: PayslipPrintManagerProps) {
     window.print();
   };
 
+  const handleDownloadPdf = async () => {
+    if (payslipsToPrint.length === 0 || downloadingPdf) return;
+    setDownloadingPdf(true);
+    try {
+      await downloadPayslipsA4Pdf(payslipsToPrint, month);
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
   const formatLkr = (num: number) => {
     return (num || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   };
@@ -143,6 +157,22 @@ export function PayslipPrintManager({ employees }: PayslipPrintManagerProps) {
               <span className="text-slate-300">Period:</span>
               <PayrollMonthSelect value={month} onChange={setMonth} variant="dark" />
             </div>
+
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={payslipsToPrint.length === 0 || downloadingPdf}
+              className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs sm:text-sm transition flex items-center gap-2 shadow-lg disabled:opacity-50 cursor-pointer"
+            >
+              {downloadingPdf ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Download className="w-4 h-4" />
+              )}
+              {downloadingPdf
+                ? 'Creating PDF...'
+                : `Download PDF (${pairedSheets.length} A4)`}
+            </button>
 
             <button
               type="button"
@@ -613,7 +643,7 @@ function PayslipSingleItem({
                 <span className="truncate font-medium">ප්‍රමාද පිටවීම</span>
                 <div className="flex items-center gap-1 shrink-0">
                   <span className="inline-block border border-black px-1 text-[9px] font-mono font-bold bg-slate-50 min-w-6 text-center">
-                    {record.lateHours}
+                    {Number((record.lateHours || 0).toFixed(2))}
                   </span>
                   <span className="font-mono font-bold text-right">
                     {formatLkr(record.lateDeduction)}
@@ -625,7 +655,7 @@ function PayslipSingleItem({
                 <span className="truncate font-medium">නිවාඩු (දින)</span>
                 <div className="flex items-center gap-1 shrink-0">
                   <span className="inline-block border border-black px-1 text-[9px] font-mono font-bold bg-slate-50 min-w-6 text-center">
-                    {record.unpaidDays}
+                    {Number((record.unpaidDays || 0).toFixed(2))}
                   </span>
                   <span className="font-mono font-bold text-right">
                     {formatLkr(record.unpaidDeduction)}
