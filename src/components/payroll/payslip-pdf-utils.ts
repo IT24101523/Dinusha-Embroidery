@@ -72,12 +72,12 @@ function drawPayslipQuadrant(
   const cx = x0 + w / 2;
 
   // Company Title + Sinhala Payslip Heading
-  drawText(ctx, 'DINUSHA EMBROIDERY', cx, y0 + 42, {
-    font: `900 28px ${FONT_NUM}`,
+  drawText(ctx, 'DINUSHA EMBROIDERY', cx, y0 + 40, {
+    font: `900 30px ${FONT_NUM}`,
     align: 'center',
   });
   drawText(ctx, `වැටුප් පත්‍රිකාව (${record.month})`, cx, y0 + 82, {
-    font: `700 28px ${FONT_SANS}`,
+    font: `800 32px ${FONT_SANS}`,
     align: 'center',
     maxWidth: innerW,
   });
@@ -140,22 +140,22 @@ function drawPayslipQuadrant(
   drawVerticalSegment(col4X, 1, 3);
   drawVerticalSegment(col4X, 4, 6);
 
-  const labelFont = `700 21px ${FONT_SANS}`;
-  const valFont = `600 21px ${FONT_SANS}`;
-  const numFont = `700 21px ${FONT_NUM}`;
+  const labelFont = `700 23px ${FONT_SANS}`;
+  const valFont = `700 22px ${FONT_SANS}`;
+  const numFont = `700 22px ${FONT_NUM}`;
 
   const rowCenter = (r: number) => metaY + r * rowH + rowH / 2;
 
   // Row 0
   drawText(ctx, 'නම', col1X + 10, rowCenter(0), { font: labelFont, maxWidth: c1W - 18 });
   drawText(ctx, record.name, col2X + 10, rowCenter(0), {
-    font: `700 22px ${FONT_SANS}`,
+    font: `800 23px ${FONT_SANS}`,
     maxWidth: c2W - 18,
   });
   drawText(ctx, 'ආයතනය වෙතින් ගෙවීම්', col3X + (c3W + c4W) / 2, rowCenter(0), {
-    font: `700 19px ${FONT_SANS}`,
+    font: `700 21px ${FONT_SANS}`,
     align: 'center',
-    maxWidth: c3W + c4W - 12,
+    maxWidth: c3W + c4W - 10,
   });
 
   // Row 1
@@ -165,35 +165,35 @@ function drawPayslipQuadrant(
     maxWidth: c2W - 18,
   });
   drawText(ctx, 'සේ.භා.අ 3%', col3X + 8, rowCenter(1), {
-    font: `700 19px ${FONT_SANS}`,
-    maxWidth: c3W - 14,
+    font: `700 21px ${FONT_SANS}`,
+    maxWidth: c3W - 12,
   });
   drawText(ctx, fmtLkr(record.etf3), col4X + c4W - 10, rowCenter(1), {
     font: numFont,
     align: 'right',
-    maxWidth: c4W - 16,
+    maxWidth: c4W - 14,
   });
 
   // Row 2
   drawText(ctx, 'සේ.අ.අ අංකය', col1X + 10, rowCenter(2), {
-    font: `700 19px ${FONT_SANS}`,
-    maxWidth: c1W - 16,
+    font: `700 22px ${FONT_SANS}`,
+    maxWidth: c1W - 14,
   });
   drawText(
     ctx,
     isNonEpfEmployee(record) ? 'Non-EPF' : String(record.epfNo),
     col2X + 10,
     rowCenter(2),
-    { font: `800 23px ${FONT_NUM}`, maxWidth: c2W - 18 }
+    { font: `800 24px ${FONT_NUM}`, maxWidth: c2W - 18 }
   );
   drawText(ctx, 'සේ.අ.අ 12%', col3X + 8, rowCenter(2), {
-    font: `700 19px ${FONT_SANS}`,
-    maxWidth: c3W - 14,
+    font: `700 21px ${FONT_SANS}`,
+    maxWidth: c3W - 12,
   });
   drawText(ctx, fmtLkr(record.epf12), col4X + c4W - 10, rowCenter(2), {
     font: numFont,
     align: 'right',
-    maxWidth: c4W - 16,
+    maxWidth: c4W - 14,
   });
 
   // Row 3 (Role spans cols 2..4)
@@ -210,8 +210,8 @@ function drawPayslipQuadrant(
     maxWidth: c2W - 18,
   });
   drawText(ctx, 'ශ්‍රේණිය', col3X + 8, rowCenter(4), {
-    font: `700 20px ${FONT_SANS}`,
-    maxWidth: c3W - 14,
+    font: `700 21px ${FONT_SANS}`,
+    maxWidth: c3W - 12,
   });
   drawText(ctx, record.grade || '-', col3X + c3W + c4W / 2, rowCenter(4), {
     font: valFont,
@@ -226,11 +226,11 @@ function drawPayslipQuadrant(
     maxWidth: c2W - 18,
   });
   drawText(ctx, 'ගිණුම', col3X + 8, rowCenter(5), {
-    font: `700 19px ${FONT_SANS}`,
-    maxWidth: c3W - 14,
+    font: `700 21px ${FONT_SANS}`,
+    maxWidth: c3W - 12,
   });
   drawText(ctx, record.accountNo || '-', col4X + 8, rowCenter(5), {
-    font: `600 20px ${FONT_NUM}`,
+    font: `700 21px ${FONT_NUM}`,
     maxWidth: c4W - 14,
   });
 
@@ -242,7 +242,7 @@ function drawPayslipQuadrant(
   const rightColX = innerX + halfColW + colGap;
   const dividerX = innerX + halfColW + colGap / 2;
 
-  ctx.strokeStyle = '#cbd5e1';
+  ctx.strokeStyle = '#94a3b8';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(dividerX, midTop);
@@ -251,16 +251,16 @@ function drawPayslipQuadrant(
 
   // Sub-headers
   drawText(ctx, 'එකතු කිරීම්', leftColX + halfColW / 2, midTop + 18, {
-    font: `800 24px ${FONT_SANS}`,
+    font: `800 26px ${FONT_SANS}`,
     align: 'center',
   });
   drawText(ctx, 'අඩුකිරීම්', rightColX + halfColW / 2, midTop + 18, {
-    font: `800 24px ${FONT_SANS}`,
+    font: `800 26px ${FONT_SANS}`,
     align: 'center',
   });
 
   ctx.strokeStyle = '#000000';
-  ctx.lineWidth = 2.6;
+  ctx.lineWidth = 2.8;
   ctx.beginPath();
   ctx.moveTo(leftColX, midTop + 40);
   ctx.lineTo(leftColX + halfColW, midTop + 40);
@@ -268,9 +268,9 @@ function drawPayslipQuadrant(
   ctx.lineTo(rightColX + halfColW, midTop + 40);
   ctx.stroke();
 
-  const itemFont = `500 21px ${FONT_SANS}`;
-  const amtFont = `700 21px ${FONT_NUM}`;
-  const badgeFont = `700 18px ${FONT_NUM}`;
+  const itemFont = `700 24px ${FONT_SANS}`;
+  const amtFont = `700 22px ${FONT_NUM}`;
+  const badgeFont = `700 19px ${FONT_NUM}`;
 
   const drawRowItem = (
     rx: number,
@@ -280,9 +280,9 @@ function drawPayslipQuadrant(
     amount: string,
     badge?: string
   ) => {
-    const amtWidth = 148;
-    const badgeW = badge !== undefined ? 64 : 0;
-    const labelMax = rw - amtWidth - badgeW - 16;
+    const amtWidth = 138;
+    const badgeW = badge !== undefined ? 60 : 0;
+    const labelMax = rw - amtWidth - badgeW - 12;
     drawText(ctx, label, rx, ry, { font: itemFont, maxWidth: labelMax });
 
     if (badge !== undefined) {
@@ -385,18 +385,18 @@ function drawPayslipQuadrant(
   ctx.stroke();
 
   drawText(ctx, 'දළ වැටුප', leftColX, summaryTop + summaryH / 2, {
-    font: `800 22px ${FONT_SANS}`,
+    font: `800 24px ${FONT_SANS}`,
   });
   drawText(ctx, fmtLkr(record.gross), leftColX + halfColW, summaryTop + summaryH / 2, {
-    font: `800 23px ${FONT_NUM}`,
+    font: `800 24px ${FONT_NUM}`,
     align: 'right',
   });
 
   drawText(ctx, 'මුළු අඩුකිරීම්', rightColX, summaryTop + summaryH / 2, {
-    font: `800 22px ${FONT_SANS}`,
+    font: `800 24px ${FONT_SANS}`,
   });
   drawText(ctx, fmtLkr(record.totalDeductions), rightColX + halfColW, summaryTop + summaryH / 2, {
-    font: `800 23px ${FONT_NUM}`,
+    font: `800 24px ${FONT_NUM}`,
     align: 'right',
   });
 
@@ -410,29 +410,29 @@ function drawPayslipQuadrant(
   ctx.stroke();
 
   const netRowY = netTop + 44;
-  drawText(ctx, 'දළ:', innerX, netRowY, { font: `700 22px ${FONT_SANS}` });
-  drawText(ctx, fmtLkr(record.gross), innerX + 62, netRowY, {
-    font: `700 22px ${FONT_NUM}`,
+  drawText(ctx, 'දළ:', innerX, netRowY, { font: `700 24px ${FONT_SANS}` });
+  drawText(ctx, fmtLkr(record.gross), innerX + 68, netRowY, {
+    font: `700 23px ${FONT_NUM}`,
   });
 
   const netStr = fmtLkr(record.net);
   ctx.save();
-  ctx.font = `900 30px ${FONT_NUM}`;
+  ctx.font = `900 31px ${FONT_NUM}`;
   const netWidth = ctx.measureText(netStr).width;
   ctx.restore();
 
   drawText(ctx, netStr, innerX + innerW, netRowY, {
-    font: `900 30px ${FONT_NUM}`,
+    font: `900 31px ${FONT_NUM}`,
     align: 'right',
   });
   drawText(ctx, 'ශුද්ධ වැටුප:', innerX + innerW - netWidth - 18, netRowY, {
-    font: `800 24px ${FONT_SANS}`,
+    font: `800 26px ${FONT_SANS}`,
     align: 'right',
   });
 
   // Double underline under net pay
   ctx.strokeStyle = '#000000';
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 2.4;
   ctx.beginPath();
   ctx.moveTo(innerX + innerW - netWidth, netRowY + 20);
   ctx.lineTo(innerX + innerW, netRowY + 20);
@@ -442,7 +442,7 @@ function drawPayslipQuadrant(
 
   // Bottom Footer
   const footerLineY = y0 + h - 72;
-  ctx.strokeStyle = '#cbd5e1';
+  ctx.strokeStyle = '#94a3b8';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(innerX, footerLineY);
@@ -455,7 +455,7 @@ function drawPayslipQuadrant(
     cx,
     y0 + h - 38,
     {
-      font: `700 18px ${FONT_SANS}`,
+      font: `700 21px ${FONT_SANS}`,
       align: 'center',
       maxWidth: innerW,
     }
@@ -479,7 +479,8 @@ export async function downloadPayslipsA4Pdf(
     await document.fonts.ready;
   }
 
-  // Exact 10px per mm (2100 x 2970 px for A4 210mm x 297mm)
+  // Exact 12px per mm (305 DPI: 2520 x 3564 px for A4 210mm x 297mm)
+  const scale = 1.2;
   const canvasW = 2100;
   const canvasH = 2970;
   const margin = 40; // 4mm
@@ -488,12 +489,13 @@ export async function downloadPayslipsA4Pdf(
   const slotH = (canvasH - margin * 2 - gap) / 2; // 1425px (142.5mm)
 
   const canvas = document.createElement('canvas');
-  canvas.width = canvasW;
-  canvas.height = canvasH;
+  canvas.width = Math.round(canvasW * scale);
+  canvas.height = Math.round(canvasH * scale);
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     throw new Error('Could not initialize 2D canvas for PDF generation.');
   }
+  ctx.scale(scale, scale);
 
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const totalPages = Math.ceil(slips.length / 4);

@@ -425,21 +425,21 @@ function PayslipSingleItem({
   formatLkr: (n: number) => string;
 }) {
   return (
-    <div className="h-full flex flex-col justify-between font-sans text-black border-[1.5px] border-black p-2.5 print:p-[2.2mm] text-[10.5px] leading-[1.3] bg-white">
+    <div className="h-full flex flex-col justify-between font-['Nirmala_UI','Iskoola_Pota','Segoe_UI',Arial,sans-serif] text-black border-[1.5px] border-black p-2.5 print:p-[2mm] text-[11px] leading-[1.3] bg-white">
       {/* Top Section: Title + Employee Meta Grid */}
       <div>
         {/* Company Name & Title */}
         <div className="text-center border-b-[1.5px] border-black pb-1 mb-1.5">
-          <div className="text-[12px] print:text-[11.5px] font-black tracking-widest uppercase text-black leading-tight">
+          <div className="text-[12.5px] print:text-[12px] font-black tracking-widest uppercase text-black leading-tight">
             DINUSHA EMBROIDERY
           </div>
-          <h2 className="text-[13.5px] print:text-[13px] font-black tracking-wide text-black font-serif leading-tight mt-0.5">
+          <h2 className="text-[14.5px] print:text-[14px] font-black tracking-wide text-black leading-tight mt-0.5">
             වැටුප් පත්‍රිකාව ({record.month})
           </h2>
         </div>
 
         {/* Top Meta Info Grid */}
-        <div className="border border-black mb-2 text-[10px] print:text-[9.5px] leading-[1.25]">
+        <div className="border border-black mb-2 text-[10.5px] print:text-[10px] leading-[1.25]">
           <table className="w-full border-collapse table-fixed">
             <tbody>
               <tr className="border-b border-black">
@@ -528,48 +528,48 @@ function PayslipSingleItem({
       </div>
 
       {/* Middle Section (Flex-1): Two Columns — Earnings (එකතු කිරීම්) & Deductions (අඩුකිරීම්) */}
-      <div className="flex-1 grid grid-cols-2 gap-2.5 text-[10.5px] print:text-[10px] leading-[1.35]">
+      <div className="flex-1 grid grid-cols-2 gap-2.5 text-[11px] print:text-[10.5px] leading-[1.35]">
         {/* Earnings */}
         <div className="flex flex-col justify-between">
           <div>
-            <div className="text-center font-black text-[11px] border-b-[1.5px] border-black pb-0.5 mb-1">
+            <div className="text-center font-black text-[11.5px] border-b-[1.5px] border-black pb-0.5 mb-1">
               එකතු කිරීම්
             </div>
 
             <div className="space-y-[2.5px]">
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">මූලික වැටුප</span>
+                <span className="truncate font-bold text-black">මූලික වැටුප</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.basic)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">නිෂ්පාදන දීමනාව</span>
+                <span className="truncate font-bold text-black">නිෂ්පාදන දීමනාව</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.prodAllow)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">ශ්‍රේණිගත දීමනාව</span>
+                <span className="truncate font-bold text-black">ශ්‍රේණිගත දීමනාව</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.gradeAllow)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">පැමිණීමේ දීමනාව</span>
+                <span className="truncate font-bold text-black">පැමිණීමේ දීමනාව</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.attAllow)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">ප්‍රවාහන දීමනාව</span>
+                <span className="truncate font-bold text-black">ප්‍රවාහන දීමනාව</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.transAllow)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">රාත්‍රී දීමනාව</span>
+                <span className="truncate font-bold text-black">රාත්‍රී දීමනාව</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.nightAllow)}</span>
               </div>
 
               {/* Normal OT */}
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">සාමාන්‍ය OT</span>
+                <span className="truncate font-bold text-black">සාමාන්‍ය OT</span>
                 <div className="flex items-center gap-1 shrink-0">
                   <span className="inline-block border border-black px-1 text-[9px] font-mono font-bold bg-slate-50 min-w-6 text-center">
                     {record.otHours}
@@ -582,7 +582,7 @@ function PayslipSingleItem({
 
               {/* Double OT */}
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">ද්විත්ව OT</span>
+                <span className="truncate font-bold text-black">ද්විත්ව OT</span>
                 <div className="flex items-center gap-1 shrink-0">
                   <span className="inline-block border border-black px-1 text-[9px] font-mono font-bold bg-slate-50 min-w-6 text-center">
                     {record.sotHours}
@@ -594,53 +594,53 @@ function PayslipSingleItem({
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">ත්‍රිත්ව OT</span>
+                <span className="truncate font-bold text-black">ත්‍රිත්ව OT</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.totAmt)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">පොහෝය දින</span>
+                <span className="truncate font-bold text-black">පොහෝය දින</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.poyaDayAmt)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">ඉරිදා ගෙවීම්</span>
+                <span className="truncate font-bold text-black">ඉරිදා ගෙවීම්</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.sundayAmt)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">විශේෂ නිවාඩු</span>
+                <span className="truncate font-bold text-black">විශේෂ නිවාඩු</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.specialLeaveAmt)}</span>
               </div>
             </div>
           </div>
 
-          <div className="mt-1.5 py-0.5 border-t border-b border-black flex justify-between items-center font-black text-[11px]">
+          <div className="mt-1.5 py-0.5 border-t border-b border-black flex justify-between items-center font-black text-[11.5px]">
             <span>දළ වැටුප</span>
             <span className="font-mono font-black">{formatLkr(record.gross)}</span>
           </div>
         </div>
 
         {/* Deductions */}
-        <div className="flex flex-col justify-between border-l border-slate-300 pl-2">
+        <div className="flex flex-col justify-between border-l border-slate-400 pl-2">
           <div>
-            <div className="text-center font-black text-[11px] border-b-[1.5px] border-black pb-0.5 mb-1">
+            <div className="text-center font-black text-[11.5px] border-b-[1.5px] border-black pb-0.5 mb-1">
               අඩුකිරීම්
             </div>
 
             <div className="space-y-[3px]">
               <div className="flex justify-between items-center gap-1">
-                <span className="font-bold truncate">දළ වැටුප</span>
+                <span className="font-extrabold text-black truncate">දළ වැටුප</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.gross)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">සේ.අ.අ 8%</span>
+                <span className="truncate font-bold text-black">සේ.අ.අ 8%</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.epf8)}</span>
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">ප්‍රමාද පිටවීම</span>
+                <span className="truncate font-bold text-black">ප්‍රමාද පිටවීම</span>
                 <div className="flex items-center gap-1 shrink-0">
                   <span className="inline-block border border-black px-1 text-[9px] font-mono font-bold bg-slate-50 min-w-6 text-center">
                     {Number((record.lateHours || 0).toFixed(2))}
@@ -652,7 +652,7 @@ function PayslipSingleItem({
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">නිවාඩු (දින)</span>
+                <span className="truncate font-bold text-black">නිවාඩු (දින)</span>
                 <div className="flex items-center gap-1 shrink-0">
                   <span className="inline-block border border-black px-1 text-[9px] font-mono font-bold bg-slate-50 min-w-6 text-center">
                     {Number((record.unpaidDays || 0).toFixed(2))}
@@ -664,13 +664,13 @@ function PayslipSingleItem({
               </div>
 
               <div className="flex justify-between items-center gap-1">
-                <span className="truncate font-medium">වැටුප් අත්තිකාරම්</span>
+                <span className="truncate font-bold text-black">වැටුප් අත්තිකාරම්</span>
                 <span className="font-mono font-bold shrink-0">{formatLkr(record.advance)}</span>
               </div>
             </div>
           </div>
 
-          <div className="mt-1.5 py-0.5 border-t border-b border-black flex justify-between items-center font-black text-[11px]">
+          <div className="mt-1.5 py-0.5 border-t border-b border-black flex justify-between items-center font-black text-[11.5px]">
             <span>මුළු අඩුකිරීම්</span>
             <span className="font-mono font-black">{formatLkr(record.totalDeductions)}</span>
           </div>
@@ -679,22 +679,22 @@ function PayslipSingleItem({
 
       {/* Bottom Section: Final Net Pay Row + Footer */}
       <div>
-        <div className="mt-2 pt-1.5 border-t-[1.5px] border-black flex justify-between items-center text-[11px]">
-          <div className="font-bold text-slate-900">
+        <div className="mt-2 pt-1.5 border-t-[1.5px] border-black flex justify-between items-center text-[11.5px]">
+          <div className="font-bold text-black">
             දළ: <span className="font-mono font-bold">{formatLkr(record.gross)}</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="font-black text-[12px]">ශුද්ධ වැටුප:</span>
-            <span className="font-mono font-black text-[14px] border-b-2 border-double border-black">
+            <span className="font-black text-[12.5px]">ශුද්ධ වැටුප:</span>
+            <span className="font-mono font-black text-[14.5px] border-b-2 border-double border-black">
               {formatLkr(record.net)}
             </span>
           </div>
         </div>
 
         {/* Footer */}
-        <div className="mt-1.5 pt-1 text-center text-[9px] font-bold border-t border-slate-300">
+        <div className="mt-1.5 pt-1 text-center text-[10px] font-bold text-black border-t border-slate-400">
           <span>ඔබගේ සේවය සඳහා ස්තූතියි</span> —{' '}
-          <span className="font-mono text-[8.5px] text-slate-800">දුරකථන - 0760958645 / 0332258961</span>
+          <span className="font-mono text-[9.5px] font-bold text-black">දුරකථන - 0760958645 / 0332258961</span>
         </div>
       </div>
     </div>
