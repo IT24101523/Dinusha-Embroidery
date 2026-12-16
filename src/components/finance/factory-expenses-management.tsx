@@ -23,6 +23,7 @@ import {
   type FinanceOpexLog,
 } from '@/actions/finance';
 import { COGS_CATEGORIES, OPEX_CATEGORIES } from './finance-seed';
+import { compressBillReceiptImage, estimateDataUrlKb } from '@/lib/image-compression';
 
 export type ExpensesSubTab = 'cogs' | 'expense';
 type PeriodFilterType = 'monthly' | 'weekly' | 'daily';
@@ -104,6 +105,7 @@ export function FactoryExpensesManagement({
   const [opexDesc, setOpexDesc] = useState('');
   const [opexAmount, setOpexAmount] = useState('');
   const [opexBillDataUrl, setOpexBillDataUrl] = useState<string | null>(null);
+  const [isCompressingBill, setIsCompressingBill] = useState(false);
   const opexFileRef = useRef<HTMLInputElement>(null);
 
   const [receiptModalSrc, setReceiptModalSrc] = useState<string | null>(null);
@@ -271,21 +273,31 @@ export function FactoryExpensesManagement({
     });
   };
 
-  const handleOpexFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleOpexFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) {
       setOpexBillDataUrl(null);
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      setOpexBillDataUrl(typeof reader.result === 'string' ? reader.result : null);
-    };
-    reader.readAsDataURL(file);
+    setIsCompressingBill(true);
+    try {
+      const compressed = await compressBillReceiptImage(file);
+      setOpexBillDataUrl(compressed);
+    } catch (err) {
+      setOpexBillDataUrl(null);
+      if (opexFileRef.current) opexFileRef.current.value = '';
+      pushToast(
+        err instanceof Error ? err.message : 'Failed to process receipt photo',
+        'danger'
+      );
+    } finally {
+      setIsCompressingBill(false);
+    }
   };
 
   const handleAddOpex = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCompressingBill) return;
     const amount = parseFloat(opexAmount);
     if (!opexDate || !opexDesc.trim() || isNaN(amount) || amount <= 0) return;
 
@@ -703,12 +715,26 @@ export function FactoryExpensesManagement({
                   onChange={handleOpexFileChange}
                   className="w-full text-[10px] text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-[10px] file:font-bold file:bg-slate-200 file:text-slate-700 hover:file:bg-slate-300 cursor-pointer"
                 />
+                {isCompressingBill ? (
+                  <p className="mt-1 text-[10px] font-semibold text-slate-500">
+                    Compressing receipt image...
+                  </p>
+                ) : opexBillDataUrl ? (
+                  <p className="mt-1 text-[10px] font-semibold text-emerald-700">
+                    Optimized &amp; ready ({estimateDataUrlKb(opexBillDataUrl)} KB)
+                  </p>
+                ) : (
+                  <p className="mt-1 text-[10px] text-slate-400">
+                    Auto-compressed (~100 KB) to save cloud storage
+                  </p>
+                )}
               </div>
               <button
                 type="submit"
-                className="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold p-2.5 rounded-xl text-xs shadow-sm transition-all cursor-pointer"
+                disabled={isCompressingBill}
+                className="w-full bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white font-bold p-2.5 rounded-xl text-xs shadow-sm transition-all cursor-pointer"
               >
-                Save Bill Record
+                {isCompressingBill ? 'Optimizing Photo...' : 'Save Bill Record'}
               </button>
             </form>
           </div>

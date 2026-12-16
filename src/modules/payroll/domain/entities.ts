@@ -6,10 +6,14 @@ export interface EmployeeEntity {
   fullName: string;
   dob?: string | null;
   gender?: string | null;
+  maritalStatus?: string | null;
   nic: string;
   address?: string | null;
+  gnDivision?: string | null;
   phone?: string | null;
   emergencyPhone?: string | null;
+  educationalQualifications?: string | null;
+  otherDetails?: string | null;
   role: string;
   department: string;
   grade?: string | null;

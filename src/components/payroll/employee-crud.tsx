@@ -17,11 +17,13 @@ import {
   permanentlyDeleteEmployeeAction,
 } from '@/actions/employees';
 import { DeleteEmployeeModal } from './delete-employee-modal';
+import { HrPersonalFileDocs } from './hr-personal-file-docs';
 import {
   UserPlus,
   Pencil,
   Trash2,
   FileCheck,
+  FileText,
   CheckCircle2,
   Calendar,
   AlertCircle,
@@ -44,7 +46,7 @@ interface EmployeeCrudProps {
   initialEmployees: EmployeeEntity[];
   onEmployeesChange?: (updated: EmployeeEntity[]) => void;
   onOpenCalculator?: (employeeId: string) => void;
-  externalSubTab?: 'directory' | 'nonEpf' | 'form' | 'removed';
+  externalSubTab?: 'directory' | 'nonEpf' | 'form' | 'hrDocs' | 'removed';
 }
 
 const DEFAULT_FORM: EmployeeFormData = {
@@ -54,10 +56,14 @@ const DEFAULT_FORM: EmployeeFormData = {
   fullName: '',
   dob: '',
   gender: 'Male',
+  maritalStatus: '',
   nic: '',
   address: '',
+  gnDivision: '',
   phone: '',
   emergencyPhone: '',
+  educationalQualifications: '',
+  otherDetails: '',
   role: 'Embroidery Machine Operator',
   department: 'නිෂ්පාදන අංශය',
   grade: 'Grade A',
@@ -155,9 +161,10 @@ export function EmployeeCrud({
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [confirmPermanentId, setConfirmPermanentId] = useState<string | null>(null);
   const [permanentDeletingId, setPermanentDeletingId] = useState<string | null>(null);
-  const [subTab, setSubTab] = useState<'directory' | 'nonEpf' | 'form' | 'removed'>(
+  const [subTab, setSubTab] = useState<'directory' | 'nonEpf' | 'form' | 'hrDocs' | 'removed'>(
     externalSubTab || 'directory'
   );
+  const [selectedHrDocEmpId, setSelectedHrDocEmpId] = useState<string | null>(null);
 
   // Non-EPF / Casual Staff simple form (Name, Job Role, Basic Salary only)
   const [nonEpfEditingId, setNonEpfEditingId] = useState<string | null>(null);
@@ -366,10 +373,19 @@ export function EmployeeCrud({
       fullName: emp.fullName,
       dob: emp.dob || '',
       gender: emp.gender === 'Female' || emp.gender === 'Other' ? emp.gender : 'Male',
+      maritalStatus:
+        emp.maritalStatus === 'Single' ||
+        emp.maritalStatus === 'Married' ||
+        emp.maritalStatus === 'Other'
+          ? emp.maritalStatus
+          : '',
       nic: emp.nic,
       address: emp.address || '',
+      gnDivision: emp.gnDivision || '',
       phone: emp.phone || '',
       emergencyPhone: emp.emergencyPhone || '',
+      educationalQualifications: emp.educationalQualifications || '',
+      otherDetails: emp.otherDetails || '',
       role: emp.role,
       department: emp.department || 'නිෂ්පාදන අංශය',
       grade: emp.grade || 'Grade A',
@@ -520,10 +536,10 @@ export function EmployeeCrud({
   ];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 print:space-y-0">
       {statusMsg && (
         <div
-          className={`p-4 rounded-2xl text-sm flex items-center gap-3 shadow-xs border ${
+          className={`p-4 rounded-2xl text-sm flex items-center gap-3 shadow-xs border print:hidden ${
             statusMsg.type === 'success'
               ? 'bg-emerald-50/95 text-emerald-900 border-emerald-200'
               : 'bg-rose-50/95 text-rose-900 border-rose-200'
@@ -538,8 +554,8 @@ export function EmployeeCrud({
         </div>
       )}
 
-      {/* Dedicated 2-Tab Navigation Bar: Directory vs Register / Edit */}
-      <div className="bg-white rounded-2xl border border-slate-200/90 p-1.5 shadow-xs flex flex-wrap items-center justify-between gap-2">
+      {/* Dedicated Tab Navigation Bar */}
+      <div className="bg-white rounded-2xl border border-slate-200/90 p-1.5 shadow-xs flex flex-wrap items-center justify-between gap-2 print:hidden">
         <div
           role="tablist"
           aria-label="Employee workspace views"
@@ -614,6 +630,31 @@ export function EmployeeCrud({
                 EPF #{formData.epfNo}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            id={`${subTabIdPrefix}-hrDocs`}
+            aria-selected={subTab === 'hrDocs'}
+            onClick={() => setSubTab('hrDocs')}
+            className={`relative flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${
+              subTab === 'hrDocs'
+                ? 'bg-[#007c96] text-white shadow-sm after:content-[""] after:absolute after:inset-x-4 after:bottom-1 after:border-b-2 after:border-cyan-200'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+          >
+            <FileText className="w-4 h-4" />
+            <span>HR File Docs (EPF)</span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                subTab === 'hrDocs'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-cyan-100 text-cyan-800'
+              }`}
+            >
+              4 Docs
+            </span>
           </button>
 
           <button
@@ -1006,7 +1047,7 @@ export function EmployeeCrud({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Initials *
+                    Initials (මුලකුරු) *
                   </label>
                   <input
                     type="text"
@@ -1015,9 +1056,23 @@ export function EmployeeCrud({
                     value={formData.initials || ''}
                     onChange={(e) => {
                       const initials = e.target.value;
-                      const surname = formData.surname || '';
-                      const fullName = surname ? `${initials} ${surname}`.trim() : initials;
-                      setFormData((prev) => ({ ...prev, initials, fullName }));
+                      setFormData((prev) => {
+                        const prevCombined = [prev.initials, prev.surname]
+                          .filter(Boolean)
+                          .join(' ')
+                          .trim();
+                        const nextCombined = [initials, prev.surname]
+                          .filter(Boolean)
+                          .join(' ')
+                          .trim();
+                        const shouldSyncFull =
+                          !prev.fullName.trim() || prev.fullName.trim() === prevCombined;
+                        return {
+                          ...prev,
+                          initials,
+                          fullName: shouldSyncFull ? nextCombined : prev.fullName,
+                        };
+                      });
                       setFieldErrors((prev) => {
                         const next = { ...prev };
                         delete next.initials;
@@ -1039,7 +1094,7 @@ export function EmployeeCrud({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Surname *
+                    Surname (වාසගම) *
                   </label>
                   <input
                     type="text"
@@ -1048,9 +1103,23 @@ export function EmployeeCrud({
                     value={formData.surname || ''}
                     onChange={(e) => {
                       const surname = e.target.value;
-                      const initials = formData.initials || '';
-                      const fullName = initials ? `${initials} ${surname}`.trim() : surname;
-                      setFormData((prev) => ({ ...prev, surname, fullName }));
+                      setFormData((prev) => {
+                        const prevCombined = [prev.initials, prev.surname]
+                          .filter(Boolean)
+                          .join(' ')
+                          .trim();
+                        const nextCombined = [prev.initials, surname]
+                          .filter(Boolean)
+                          .join(' ')
+                          .trim();
+                        const shouldSyncFull =
+                          !prev.fullName.trim() || prev.fullName.trim() === prevCombined;
+                        return {
+                          ...prev,
+                          surname,
+                          fullName: shouldSyncFull ? nextCombined : prev.fullName,
+                        };
+                      });
                       setFieldErrors((prev) => {
                         const next = { ...prev };
                         delete next.surname;
@@ -1073,13 +1142,21 @@ export function EmployeeCrud({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Full Name *
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Full Name (සම්පූර්ණ නම) *
+                  </label>
+                  {(formData.initials || formData.surname) && (
+                    <span className="text-[10px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-200/80">
+                      මුලකුරු සමඟ නම: {[formData.initials, formData.surname].filter(Boolean).join(' ')}
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   required
-                  placeholder="e.g. G.A.S.N. Kumara"
+                  maxLength={255}
+                  placeholder="e.g. Gamage Saman Nipun Kumara (or full expanded name)"
                   value={formData.fullName}
                   onChange={(e) => updateField('fullName', e.target.value)}
                   className={`w-full px-3 py-2 text-sm border rounded-xl focus:outline-hidden focus:ring-2 bg-white transition ${
@@ -1088,6 +1165,9 @@ export function EmployeeCrud({
                       : 'border-slate-300 focus:ring-indigo-500'
                   }`}
                 />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Enter the complete full name here (auto-fills &ldquo;1. සම්පූර්ණ නම&rdquo; while Initials + Surname auto-fills &ldquo;2. මුලකුරු සමඟ නම&rdquo;).
+                </p>
                 {fieldErrors.fullName && (
                   <p className="text-[11px] font-medium text-rose-600 mt-1">
                     {fieldErrors.fullName}
@@ -1095,7 +1175,7 @@ export function EmployeeCrud({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <div className="flex items-center justify-between mb-1 gap-1">
                     <label className="block text-xs font-semibold text-slate-700">
@@ -1141,7 +1221,7 @@ export function EmployeeCrud({
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Gender *
+                    Gender (ස්ත්‍රී / පුරුෂ) *
                   </label>
                   <select
                     value={formData.gender || 'Male'}
@@ -1150,8 +1230,34 @@ export function EmployeeCrud({
                     }
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-indigo-500 bg-white"
                   >
-                    <option value="Male">Male</option>
-                    <option value="Female">Female</option>
+                    <option value="Male">Male (පුරුෂ)</option>
+                    <option value="Female">Female (ස්ත්‍රී)</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${subTabIdPrefix}-maritalStatus`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Marital Status (විවාහක / අවිවාහක)
+                  </label>
+                  <select
+                    id={`${subTabIdPrefix}-maritalStatus`}
+                    name="maritalStatus"
+                    value={formData.maritalStatus || ''}
+                    onChange={(e) =>
+                      updateField(
+                        'maritalStatus',
+                        e.target.value as 'Single' | 'Married' | 'Other' | ''
+                      )
+                    }
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-indigo-500 bg-white"
+                  >
+                    <option value="">-- Select --</option>
+                    <option value="Single">Single (අවිවාහක)</option>
+                    <option value="Married">Married (විවාහක)</option>
                     <option value="Other">Other</option>
                   </select>
                 </div>
@@ -1300,6 +1406,64 @@ export function EmployeeCrud({
                       {fieldErrors.emergencyPhone}
                     </p>
                   )}
+                </div>
+              </div>
+              <div>
+                <label
+                  htmlFor={`${subTabIdPrefix}-gnDivision`}
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Grama Niladhari Division (ග්‍රාම නිලධාරී කොට්ඨාසය)
+                </label>
+                <input
+                  id={`${subTabIdPrefix}-gnDivision`}
+                  name="gnDivision"
+                  type="text"
+                  maxLength={150}
+                  placeholder="e.g. 245/A Weliweriya West"
+                  value={formData.gnDivision || ''}
+                  onChange={(e) => updateField('gnDivision', e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-indigo-500 bg-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor={`${subTabIdPrefix}-educationalQualifications`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Educational Qualifications (අධ්‍යාපන සුදුසුකම්)
+                  </label>
+                  <input
+                    id={`${subTabIdPrefix}-educationalQualifications`}
+                    name="educationalQualifications"
+                    type="text"
+                    maxLength={500}
+                    placeholder="e.g. G.C.E. O/L / A/L"
+                    value={formData.educationalQualifications || ''}
+                    onChange={(e) => updateField('educationalQualifications', e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-indigo-500 bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${subTabIdPrefix}-otherDetails`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Other Notes (වෙනත්)
+                  </label>
+                  <input
+                    id={`${subTabIdPrefix}-otherDetails`}
+                    name="otherDetails"
+                    type="text"
+                    maxLength={500}
+                    placeholder="Optional notes for personal file"
+                    value={formData.otherDetails || ''}
+                    onChange={(e) => updateField('otherDetails', e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-indigo-500 bg-white"
+                  />
                 </div>
               </div>
             </div>
@@ -1773,6 +1937,18 @@ export function EmployeeCrud({
                             )}
                             <button
                               type="button"
+                              onClick={() => {
+                                setSelectedHrDocEmpId(emp.id);
+                                setSubTab('hrDocs');
+                              }}
+                              className="p-1.5 rounded-lg bg-cyan-50 hover:bg-[#007c96] text-[#007c96] hover:text-white transition cursor-pointer"
+                              title="HR Personal File Letters & Forms (EPF)"
+                              aria-label={`Open HR personal file docs for ${emp.fullName}`}
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleEdit(emp)}
                               className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-600 transition cursor-pointer"
                               title="Edit Employee"
@@ -1798,6 +1974,17 @@ export function EmployeeCrud({
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* Tab: HR File Docs (EPF Staff Only) */}
+      {subTab === 'hrDocs' && (
+        <div role="tabpanel" aria-labelledby={`${subTabIdPrefix}-hrDocs`}>
+          <HrPersonalFileDocs
+            employees={employees}
+            initialEmployeeId={selectedHrDocEmpId}
+            onEditEmployee={handleEdit}
+          />
         </div>
       )}
 

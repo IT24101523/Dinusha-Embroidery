@@ -73,8 +73,11 @@ export const employeeFormSchema = z
       .string()
       .trim()
       .min(3, 'Full Name must be at least 3 characters')
-      .max(150, 'Full Name too long')
-      .regex(/^[A-Za-z.\s'-]+$/, 'Full Name can only contain letters, dots and spaces'),
+      .max(255, 'Full Name too long')
+      .regex(
+        /^[\p{L}\p{M}.\s'-]+$/u,
+        'Full Name can only contain letters, dots and spaces'
+      ),
     dob: z
       .string()
       .trim()
@@ -94,6 +97,10 @@ export const employeeFormSchema = z
     gender: z.enum(['Male', 'Female', 'Other'], {
       message: 'Please select a valid Gender',
     }),
+    maritalStatus: z
+      .enum(['Single', 'Married', 'Other', ''])
+      .optional()
+      .nullable(),
     nic: z
       .string()
       .trim()
@@ -107,6 +114,7 @@ export const employeeFormSchema = z
       .trim()
       .min(4, 'Address must be at least 4 characters')
       .max(250, 'Address is too long'),
+    gnDivision: z.string().trim().max(150, 'GN Division too long').optional().nullable(),
     phone: z
       .string()
       .trim()
@@ -123,6 +131,13 @@ export const employeeFormSchema = z
         (v) => SL_PHONE_REGEX.test(v),
         'Enter a valid 10-digit emergency contact number (e.g. 0332258961)'
       ),
+    educationalQualifications: z
+      .string()
+      .trim()
+      .max(500, 'Educational qualifications too long')
+      .optional()
+      .nullable(),
+    otherDetails: z.string().trim().max(500, 'Other details too long').optional().nullable(),
     role: z.string().trim().min(2, 'Job role is required'),
     department: z.string().trim().default('නිෂ්පාදන අංශය'),
     grade: z.string().optional().nullable(),

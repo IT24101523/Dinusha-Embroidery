@@ -6,6 +6,27 @@ import {
 } from '../domain/entities';
 import { EmployeeFormData, NonEpfEmployeeFormData } from '../domain/validation';
 
+const OPTIONAL_HR_COLUMNS = [
+  'marital_status',
+  'gn_division',
+  'educational_qualifications',
+  'other_details',
+] as const;
+
+function hasMissingHrColumnError(error: { message?: string; code?: string } | null): boolean {
+  if (!error) return false;
+  const msg = (error.message || '').toLowerCase();
+  return OPTIONAL_HR_COLUMNS.some((col) => msg.includes(col));
+}
+
+function stripOptionalHrColumns<T extends Record<string, unknown>>(row: T): T {
+  const copy = { ...row };
+  for (const col of OPTIONAL_HR_COLUMNS) {
+    delete copy[col];
+  }
+  return copy;
+}
+
 export class EmployeeRepository {
   async getAllEmployees(includeInactive = false): Promise<EmployeeEntity[]> {
     let query = supabaseAdmin
@@ -70,39 +91,53 @@ export class EmployeeRepository {
       }
     }
 
-    const { data, error } = await supabaseAdmin
+    const insertRow = {
+      epf_no: payload.epfNo,
+      initials: payload.initials || null,
+      surname: payload.surname || null,
+      full_name: payload.fullName,
+      dob: payload.dob || null,
+      gender: payload.gender || null,
+      marital_status: payload.maritalStatus || null,
+      nic: payload.nic,
+      address: payload.address || null,
+      gn_division: payload.gnDivision || null,
+      phone: payload.phone || null,
+      emergency_phone: payload.emergencyPhone || null,
+      educational_qualifications: payload.educationalQualifications || null,
+      other_details: payload.otherDetails || null,
+      role: payload.role,
+      department: payload.department || 'නිෂ්පාදන අංශය',
+      grade: payload.grade || null,
+      bank_name: payload.bankName || null,
+      account_no: payload.accountNo || null,
+      basic_salary: payload.basicSalary,
+      joined_date: payload.joinedDate || null,
+      photo_url: payload.photoUrl || null,
+      has_nic_copy: payload.hasNicCopy ?? false,
+      has_birth_certificate: payload.hasBirthCertificate ?? false,
+      has_gramasewaka_cert: payload.hasGramasewakaCert ?? false,
+      has_police_report: payload.hasPoliceReport ?? false,
+      has_medical_report: payload.hasMedicalReport ?? false,
+      has_appointment_letter: payload.hasAppointmentLetter ?? false,
+      is_active: payload.isActive ?? true,
+    };
+
+    let { data, error } = await supabaseAdmin
       .from('employees')
-      .insert([
-        {
-          epf_no: payload.epfNo,
-          initials: payload.initials || null,
-          surname: payload.surname || null,
-          full_name: payload.fullName,
-          dob: payload.dob || null,
-          gender: payload.gender || null,
-          nic: payload.nic,
-          address: payload.address || null,
-          phone: payload.phone || null,
-          emergency_phone: payload.emergencyPhone || null,
-          role: payload.role,
-          department: payload.department || 'නිෂ්පාදන අංශය',
-          grade: payload.grade || null,
-          bank_name: payload.bankName || null,
-          account_no: payload.accountNo || null,
-          basic_salary: payload.basicSalary,
-          joined_date: payload.joinedDate || null,
-          photo_url: payload.photoUrl || null,
-          has_nic_copy: payload.hasNicCopy ?? false,
-          has_birth_certificate: payload.hasBirthCertificate ?? false,
-          has_gramasewaka_cert: payload.hasGramasewakaCert ?? false,
-          has_police_report: payload.hasPoliceReport ?? false,
-          has_medical_report: payload.hasMedicalReport ?? false,
-          has_appointment_letter: payload.hasAppointmentLetter ?? false,
-          is_active: payload.isActive ?? true,
-        },
-      ])
+      .insert([insertRow])
       .select()
       .single();
+
+    if (error && hasMissingHrColumnError(error)) {
+      const retry = await supabaseAdmin
+        .from('employees')
+        .insert([stripOptionalHrColumns(insertRow)])
+        .select()
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       console.error('[EmployeeRepository] createEmployee error:', error);
@@ -123,10 +158,16 @@ export class EmployeeRepository {
     if (payload.fullName !== undefined) updateData.full_name = payload.fullName;
     if (payload.dob !== undefined) updateData.dob = payload.dob;
     if (payload.gender !== undefined) updateData.gender = payload.gender;
+    if (payload.maritalStatus !== undefined) updateData.marital_status = payload.maritalStatus || null;
     if (payload.nic !== undefined) updateData.nic = payload.nic;
     if (payload.address !== undefined) updateData.address = payload.address;
+    if (payload.gnDivision !== undefined) updateData.gn_division = payload.gnDivision || null;
     if (payload.phone !== undefined) updateData.phone = payload.phone;
     if (payload.emergencyPhone !== undefined) updateData.emergency_phone = payload.emergencyPhone;
+    if (payload.educationalQualifications !== undefined) {
+      updateData.educational_qualifications = payload.educationalQualifications || null;
+    }
+    if (payload.otherDetails !== undefined) updateData.other_details = payload.otherDetails || null;
     if (payload.role !== undefined) updateData.role = payload.role;
     if (payload.department !== undefined) updateData.department = payload.department;
     if (payload.grade !== undefined) updateData.grade = payload.grade;
@@ -143,12 +184,23 @@ export class EmployeeRepository {
     if (payload.hasAppointmentLetter !== undefined) updateData.has_appointment_letter = payload.hasAppointmentLetter;
     if (payload.isActive !== undefined) updateData.is_active = payload.isActive;
 
-    const { data, error } = await supabaseAdmin
+    let { data, error } = await supabaseAdmin
       .from('employees')
       .update(updateData)
       .eq('id', id)
       .select()
       .single();
+
+    if (error && hasMissingHrColumnError(error)) {
+      const retry = await supabaseAdmin
+        .from('employees')
+        .update(stripOptionalHrColumns(updateData))
+        .eq('id', id)
+        .select()
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       console.error('[EmployeeRepository] updateEmployee error:', error);
@@ -231,10 +283,16 @@ export class EmployeeRepository {
       fullName: String(row.full_name),
       dob: row.dob ? String(row.dob) : null,
       gender: row.gender ? String(row.gender) : null,
+      maritalStatus: row.marital_status ? String(row.marital_status) : null,
       nic: String(row.nic),
       address: row.address ? String(row.address) : null,
+      gnDivision: row.gn_division ? String(row.gn_division) : null,
       phone: row.phone ? String(row.phone) : null,
       emergencyPhone: row.emergency_phone ? String(row.emergency_phone) : null,
+      educationalQualifications: row.educational_qualifications
+        ? String(row.educational_qualifications)
+        : null,
+      otherDetails: row.other_details ? String(row.other_details) : null,
       role: String(row.role),
       department: String(row.department || 'නිෂ්පාදන අංශය'),
       grade: row.grade ? String(row.grade) : null,

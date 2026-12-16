@@ -48,6 +48,7 @@ import {
   type BillingInvoice,
 } from '@/actions/billing';
 import { PnlComboChart, type MonthlyChartPoint } from './pnl-combo-chart';
+import { compressBillReceiptImage } from '@/lib/image-compression';
 import {
   COGS_CATEGORIES,
   OPEX_CATEGORIES,
@@ -1011,17 +1012,23 @@ export function FinancialManagement({
     });
   };
 
-  const handleOpexFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleOpexFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) {
       setOpexBillDataUrl(null);
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      setOpexBillDataUrl(typeof reader.result === 'string' ? reader.result : null);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressBillReceiptImage(file);
+      setOpexBillDataUrl(compressed);
+    } catch (err) {
+      setOpexBillDataUrl(null);
+      if (opexFileRef.current) opexFileRef.current.value = '';
+      pushToast(
+        err instanceof Error ? err.message : 'Failed to process receipt photo',
+        'danger'
+      );
+    }
   };
 
   const handleAddOpex = async (e: React.FormEvent) => {
