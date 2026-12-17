@@ -66,7 +66,7 @@ const DEFAULT_FORM: EmployeeFormData = {
   otherDetails: '',
   role: 'Embroidery Machine Operator',
   department: 'නිෂ්පාදන අංශය',
-  grade: 'Grade A',
+  grade: '',
   bankName: 'BOC',
   accountNo: '',
   basicSalary: 30000,
@@ -137,6 +137,8 @@ function compressEmployeePhoto(file: File): Promise<string> {
     img.src = objectUrl;
   });
 }
+
+const OPERATOR_GRADES = ['Grade A', 'Grade B', 'Grade C', 'Grade D', 'Trainee', 'Senior Grade'];
 
 const JOB_ROLES = [
   'Production Supervisor',
@@ -388,7 +390,7 @@ export function EmployeeCrud({
       otherDetails: emp.otherDetails || '',
       role: emp.role,
       department: emp.department || 'නිෂ්පාදන අංශය',
-      grade: emp.grade || 'Grade A',
+      grade: emp.grade || '',
       bankName: emp.bankName || 'BOC',
       accountNo: emp.accountNo || '',
       basicSalary: emp.basicSalary,
@@ -1478,28 +1480,96 @@ export function EmployeeCrud({
                 <div className="h-px bg-slate-100 flex-1" />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Job Role *
-                </label>
-                <select
-                  value={formData.role}
-                  onChange={(e) => updateField('role', e.target.value)}
-                  className={`w-full px-3 py-2 text-sm border rounded-xl focus:outline-hidden focus:ring-2 bg-white ${
-                    fieldErrors.role
-                      ? 'border-rose-500 focus:ring-rose-500'
-                      : 'border-slate-300 focus:ring-indigo-500'
-                  }`}
-                >
-                  {JOB_ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
-                  ))}
-                </select>
-                {fieldErrors.role && (
-                  <p className="text-[11px] font-medium text-rose-600 mt-1">{fieldErrors.role}</p>
-                )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor={`${subTabIdPrefix}-role`}
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Job Role *
+                  </label>
+                  <select
+                    id={`${subTabIdPrefix}-role`}
+                    value={formData.role}
+                    onChange={(e) => updateField('role', e.target.value)}
+                    className={`w-full px-3 py-2 text-sm border rounded-xl focus:outline-hidden focus:ring-2 bg-white ${
+                      fieldErrors.role
+                        ? 'border-rose-500 focus:ring-rose-500'
+                        : 'border-slate-300 focus:ring-indigo-500'
+                    }`}
+                  >
+                    {JOB_ROLES.map((r) => (
+                      <option key={r} value={r}>
+                        {r}
+                      </option>
+                    ))}
+                  </select>
+                  {fieldErrors.role && (
+                    <p className="text-[11px] font-medium text-rose-600 mt-1">{fieldErrors.role}</p>
+                  )}
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-1 mb-1">
+                    <label
+                      htmlFor={`${subTabIdPrefix}-grade`}
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      {formData.role === 'Embroidery Machine Operator'
+                        ? 'Operator Grade (ශ්‍රේණිය) *'
+                        : 'Grade / Level (Optional)'}
+                    </label>
+                    {formData.role === 'Embroidery Machine Operator' && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        Required for Operator
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id={`${subTabIdPrefix}-grade`}
+                    name="grade"
+                    list={`${subTabIdPrefix}-gradeList`}
+                    type="text"
+                    required={formData.role === 'Embroidery Machine Operator'}
+                    maxLength={50}
+                    placeholder="Select or type e.g. Grade A"
+                    value={formData.grade || ''}
+                    onChange={(e) => updateField('grade', e.target.value)}
+                    className={`w-full px-3 py-2 text-sm border rounded-xl focus:outline-hidden focus:ring-2 bg-white transition ${
+                      fieldErrors.grade
+                        ? 'border-rose-500 focus:ring-rose-500 bg-rose-50/20'
+                        : formData.role === 'Embroidery Machine Operator'
+                        ? 'border-indigo-300 focus:ring-indigo-500'
+                        : 'border-slate-300 focus:ring-indigo-500'
+                    }`}
+                  />
+                  <datalist id={`${subTabIdPrefix}-gradeList`}>
+                    {OPERATOR_GRADES.map((g) => (
+                      <option key={g} value={g} />
+                    ))}
+                  </datalist>
+                  <div className="flex flex-wrap gap-1 mt-1.5">
+                    {OPERATOR_GRADES.slice(0, 5).map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => updateField('grade', g)}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition cursor-pointer ${
+                          formData.grade === g
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700'
+                        }`}
+                      >
+                        {g}
+                      </button>
+                    ))}
+                  </div>
+                  {fieldErrors.grade && (
+                    <p className="text-[11px] font-medium text-rose-600 mt-1">
+                      {fieldErrors.grade}
+                    </p>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1881,9 +1951,16 @@ export function EmployeeCrud({
                         </th>
 
                         <td className="py-3.5 px-3 border-b border-slate-100">
-                          <span className="inline-block px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-50/90 text-indigo-800 border border-indigo-100">
-                            {emp.role}
-                          </span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span className="inline-block px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-50/90 text-indigo-800 border border-indigo-100">
+                              {emp.role}
+                            </span>
+                            {emp.grade && (
+                              <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200/80">
+                                {emp.grade}
+                              </span>
+                            )}
+                          </div>
                         </td>
 
                         <td className="py-3.5 px-3 border-b border-slate-100 text-slate-600 font-mono text-[11px] whitespace-nowrap">

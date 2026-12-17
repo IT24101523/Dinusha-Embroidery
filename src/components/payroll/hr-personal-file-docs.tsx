@@ -316,8 +316,13 @@ export function HrPersonalFileDocs({
     setDraftEmergencyPhone(emp.emergencyPhone || '');
     setDraftEducation(emp.educationalQualifications || '');
     setDraftOtherDetails(emp.otherDetails || '');
+    const roleWithGrade =
+      emp.role === 'Embroidery Machine Operator' && emp.grade?.trim()
+        ? `${emp.role} (${emp.grade.trim()})`
+        : emp.role || '';
+
     setDraftJoinedDate(joined);
-    setDraftRole(emp.role || '');
+    setDraftRole(roleWithGrade);
     setDraftSalary(emp.basicSalary ? String(emp.basicSalary) : '');
 
     setAppointmentDate(joined || getTodayIso());
@@ -325,7 +330,7 @@ export function HrPersonalFileDocs({
     setConfirmationEffectiveDate(sixMonths || '');
     setPromotionIssueDate(getTodayIso());
     setPromotionEffectiveDate(getTodayIso());
-    setPromotionPrevRole(emp.role || '');
+    setPromotionPrevRole(roleWithGrade);
     setPromotionNewRole(
       emp.role === 'Embroidery Machine Operator'
         ? 'Production Supervisor'

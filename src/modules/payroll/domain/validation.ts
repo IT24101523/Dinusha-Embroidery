@@ -140,7 +140,7 @@ export const employeeFormSchema = z
     otherDetails: z.string().trim().max(500, 'Other details too long').optional().nullable(),
     role: z.string().trim().min(2, 'Job role is required'),
     department: z.string().trim().default('නිෂ්පාදන අංශය'),
-    grade: z.string().optional().nullable(),
+    grade: z.string().trim().max(50, 'Grade is too long').optional().nullable(),
     bankName: z.string().max(100, 'Bank name too long').optional().nullable(),
     accountNo: z
       .string()
@@ -199,6 +199,14 @@ export const employeeFormSchema = z
           });
         }
       }
+    }
+
+    if (data.role === 'Embroidery Machine Operator' && !(data.grade || '').trim()) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['grade'],
+        message: 'Please select or enter a Grade for Embroidery Machine Operator (e.g. Grade A, Grade B, Trainee)',
+      });
     }
   });
 
