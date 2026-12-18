@@ -235,12 +235,12 @@ export function DocumentPreviewModal({
       pdf.setFontSize(8.5);
       pdf.setTextColor(71, 85, 105);
       pdf.text(
-        'Industrial Multi-Head Computerized Embroidery & Uniform Manufacturing',
+        '177/5 New Kandy Rd, Weliweriya, Sri Lanka',
         textStartX,
         cursorY + 10
       );
       pdf.text(
-        '177/5 New Kandy Rd, Weliweriya, Sri Lanka  |  Tel: (+94) 77 774 8849',
+        'Tel: (+94) 77 774 8849  |  Email: dinushaemb@gmail.com',
         textStartX,
         cursorY + 14.5
       );
@@ -596,12 +596,12 @@ export function DocumentPreviewModal({
             afterSummaryY + 18) + 8;
       }
 
-      // Signature Footer
-      let safeFooterY = afterSummaryY + 10;
-      if (safeFooterY > 280) {
+      // Signature Footer — anchored to bottom of the A4 page
+      const pageH = pdf.internal.pageSize.getHeight();
+      if (afterSummaryY > pageH - 26) {
         pdf.addPage();
-        safeFooterY = 30;
       }
+      const safeFooterY = pageH - 16;
       pdf.setDrawColor(203, 213, 225);
       pdf.setLineWidth(0.3);
       pdf.line(marginX, safeFooterY - 8, pageW - marginX, safeFooterY - 8);
@@ -1002,14 +1002,19 @@ export function DocumentPreviewModal({
                   ? 'max-w-[760px] rounded-xl shadow-md'
                   : 'max-w-[794px] rounded-2xl shadow-lg'
                 : inline
-                ? 'max-w-[760px] rounded-xl shadow-md p-4 sm:p-5 space-y-3.5'
-                : 'max-w-[840px] rounded-2xl shadow-lg p-6 sm:p-8 space-y-6'
+                ? 'max-w-[760px] rounded-xl shadow-md p-4 sm:p-5'
+                : 'max-w-[840px] rounded-2xl shadow-lg p-6 sm:p-8 print:p-0 print:border-0 print:shadow-none'
             }`}
           >
             {isInvoice && isTaxDoc && inv ? (
               <GazetteTaxInvoicePreview inv={inv} inline={inline} />
             ) : (
-              <>
+              <div
+                className={`${
+                  inline ? 'min-h-[680px]' : 'min-h-[1035px] print:min-h-[268mm]'
+                } flex flex-col justify-between gap-6`}
+              >
+                <div className={inline ? 'space-y-3.5' : 'space-y-6'}>
             {/* LETTERHEAD */}
             <div
               className={`flex flex-col sm:flex-row sm:items-start justify-between border-b-2 border-slate-900 ${
@@ -1033,11 +1038,11 @@ export function DocumentPreviewModal({
                   >
                     Dinusha Embroidery
                   </h1>
-                  <p className={`font-semibold text-slate-600 ${inline ? 'text-[11px]' : 'text-xs'}`}>
-                    Industrial Multi-Head Computerized Embroidery &amp; Uniform Manufacturing
+                  <p className={`text-slate-600 ${inline ? 'text-[10.5px] mt-0.5' : 'text-[11.5px] mt-1'}`}>
+                    177/5 New Kandy Rd, Weliweriya, Sri Lanka
                   </p>
-                  <p className={`text-slate-500 ${inline ? 'text-[10px] mt-0.5' : 'text-[11px] mt-1'}`}>
-                    177/5 New Kandy Rd, Weliweriya, Sri Lanka • Tel: (+94) 77 774 8849
+                  <p className={`text-slate-500 ${inline ? 'text-[10px]' : 'text-[11px]'}`}>
+                    Tel: (+94) 77 774 8849 • Email: dinushaemb@gmail.com
                   </p>
                   {item.supplierTaxNo && (
                     <p
@@ -1435,23 +1440,24 @@ export function DocumentPreviewModal({
                 </div>
               </div>
             )}
+                </div>
 
-            {/* SIGNATURE FOOTER */}
-            <div
-              className={`border-t border-slate-200 flex justify-between items-end text-slate-500 ${
-                inline ? 'pt-4 text-[10px]' : 'pt-8 text-[11px]'
-              }`}
-            >
-              <div>
-                <p className="font-bold text-slate-700">Thank you for your business!</p>
-                <p>Dinusha Embroidery • Weliweriya, Sri Lanka</p>
+                {/* SIGNATURE FOOTER (Anchored at bottom of A4 sheet) */}
+                <div
+                  className={`border-t border-slate-200 flex justify-between items-end text-slate-500 break-inside-avoid ${
+                    inline ? 'pt-4 text-[10px]' : 'pt-6 text-[11px]'
+                  }`}
+                >
+                  <div>
+                    <p className="font-bold text-slate-700">Thank you for your business!</p>
+                    <p>Dinusha Embroidery • Weliweriya, Sri Lanka</p>
+                  </div>
+                  <div className="text-center">
+                    <div className={`border-b border-slate-400 mb-1 ${inline ? 'w-36' : 'w-44'}`} />
+                    <p className="font-bold text-slate-700">Authorized Signature</p>
+                  </div>
+                </div>
               </div>
-              <div className="text-center">
-                <div className={`border-b border-slate-400 mb-1 ${inline ? 'w-36' : 'w-44'}`} />
-                <p className="font-bold text-slate-700">Authorized Signature</p>
-              </div>
-            </div>
-              </>
             )}
           </div>
         </div>
