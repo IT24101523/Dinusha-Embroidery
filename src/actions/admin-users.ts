@@ -776,12 +776,30 @@ export async function resolveApprovalRequestAction(input: {
               : 'Failed to unlock paid salary record in database.',
         };
       }
-    } else if (
-      parsed.requestKind === 'INVOICE_DELETE' &&
-      parsed.invoiceId &&
-      !parsed.invoiceId.startsWith('local-')
-    ) {
-      await supabaseAdmin.from('billing_invoices').delete().eq('id', parsed.invoiceId);
+    } else if (parsed.requestKind === 'INVOICE_DELETE' && parsed.invoiceId) {
+      if (!parsed.invoiceId.startsWith('local-') && !parsed.invoiceId.startsWith('cloud-')) {
+        await supabaseAdmin.from('billing_invoices').delete().eq('id', parsed.invoiceId);
+      }
+      try {
+        const { readCloudLedger, writeCloudLedger } = await import('@/lib/supabase/cloud-kv');
+        const store = await readCloudLedger<{
+          customers?: unknown[];
+          items?: unknown[];
+          quotes?: unknown[];
+          invoices?: Array<{ id?: string }>;
+        }>('billing_bundle_v1', { customers: [], items: [], quotes: [], invoices: [] });
+        if (store.cloudReady && Array.isArray(store.data.invoices)) {
+          const nextInvs = store.data.invoices.filter((i) => i.id !== parsed.invoiceId);
+          if (nextInvs.length !== store.data.invoices.length) {
+            await writeCloudLedger('billing_bundle_v1', {
+              ...store.data,
+              invoices: nextInvs,
+            });
+          }
+        }
+      } catch {
+        // non-blocking cleanup
+      }
     }
   }
 

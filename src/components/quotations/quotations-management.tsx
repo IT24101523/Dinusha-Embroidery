@@ -193,6 +193,7 @@ export function QuotationsManagement({
 
   const [activeTab, setActiveTab] = useState<BillingWorkspaceTab>(externalSubTab || 'invoices');
   const [cloudReady, setCloudReady] = useState(false);
+  const [cloudLoadError, setCloudLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [toastMsg, setToastMsg] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
 
@@ -360,7 +361,7 @@ export function QuotationsManagement({
       (r) =>
         r.requestKind === 'INVOICE_EDIT' &&
         r.status === 'APPROVED' &&
-        (r.invoiceId === inv.id || r.invoiceNumber === inv.invoiceNumber)
+        (r.invoiceId ? r.invoiceId === inv.id : r.invoiceNumber === inv.invoiceNumber)
     );
   };
 
@@ -371,7 +372,7 @@ export function QuotationsManagement({
       (r) =>
         (r.requestKind === 'INVOICE_EDIT' || r.requestKind === 'INVOICE_DELETE') &&
         r.status === 'PENDING' &&
-        (r.invoiceId === inv.id || r.invoiceNumber === inv.invoiceNumber)
+        (r.invoiceId ? r.invoiceId === inv.id : r.invoiceNumber === inv.invoiceNumber)
     );
   };
 
@@ -392,102 +393,104 @@ export function QuotationsManagement({
   };
 
   // Load initial billing bundle + approval requests
-  useEffect(() => {
-    let active = true;
-    async function load() {
-      const [res, reqRes, taxRes] = await Promise.all([
-        fetchBillingBundleAction(),
-        fetchApprovalRequestsAction().catch(() => ({ success: false, requests: [] })),
-        fetchTaxComplianceAction().catch(() => null),
-      ]);
-      if (!active) return;
+  const loadBillingBundle = async () => {
+    setLoading(true);
+    setCloudLoadError(null);
+    const [res, reqRes, taxRes] = await Promise.all([
+      fetchBillingBundleAction().catch((err) => ({
+        success: false as const,
+        data: undefined,
+        error: err instanceof Error ? err.message : 'Failed to reach billing cloud endpoint',
+      })),
+      fetchApprovalRequestsAction().catch(() => ({ success: false, requests: [] })),
+      fetchTaxComplianceAction().catch(() => null),
+    ]);
 
-      if (taxRes && taxRes.success) {
-        setSupplierTaxProfile(taxRes.data.supplierProfile);
-        setSupplierTaxNo(taxRes.data.supplierProfile.supplierTin);
-        setPlaceOfSupply(taxRes.data.supplierProfile.defaultPlaceOfSupply || 'Weliweriya');
-        setCustomerTaxProfiles(taxRes.data.customerProfiles || {});
-        setInputVatRecords(taxRes.data.inputVatRecords || []);
-      }
-
-      const localReqs = safeReadLocal<ErpApprovalRequestEntity[]>(
-        LOCAL_APPROVAL_REQUESTS_KEY,
-        []
-      );
-      const reqMap = new Map<string, ErpApprovalRequestEntity>();
-      (reqRes.requests || []).forEach((r) => reqMap.set(r.id, r));
-      localReqs.forEach((r) => {
-        if (!reqMap.has(r.id)) reqMap.set(r.id, r);
-      });
-      const mergedReqs = Array.from(reqMap.values());
-      setApprovalRequests(mergedReqs);
-
-      const approvedDeleteIds = new Set(
-        mergedReqs
-          .filter((r) => r.requestKind === 'INVOICE_DELETE' && r.status === 'APPROVED')
-          .flatMap((r) => [r.invoiceId || '', r.invoiceNumber || ''])
-          .filter(Boolean)
-      );
-
-      const localCusts = safeReadLocal<BillingCustomer[]>(STORAGE_KEYS.customers, []);
-      const localItems = safeReadLocal<BillingCatalogItem[]>(STORAGE_KEYS.items, []);
-      const localQuotes = safeReadLocal<BillingQuote[]>(STORAGE_KEYS.quotes, []);
-      const localInvs = safeReadLocal<BillingInvoice[]>(STORAGE_KEYS.invoices, []);
-
-      if (res.success && res.data && res.data.cloudReady) {
-        setCloudReady(true);
-        const mergeById = <T extends { id: string }>(cloudArr: T[], locArr: T[]): T[] => {
-          const map = new Map<string, T>();
-          cloudArr.forEach((x) => map.set(x.id, x));
-          locArr.forEach((x) => {
-            if (!map.has(x.id)) map.set(x.id, x);
-          });
-          return Array.from(map.values());
-        };
-        const mergedCusts = mergeById(res.data.customers, localCusts);
-        const mergedItems = mergeById(res.data.items, localItems);
-        const mergedQuotes = mergeById(res.data.quotes, localQuotes);
-        const mergedInvs = mergeById(res.data.invoices, localInvs).filter(
-          (inv) =>
-            !approvedDeleteIds.has(inv.id) && !approvedDeleteIds.has(inv.invoiceNumber)
-        );
-
-        setCustomCustomers(mergedCusts);
-        setCustomItems(mergedItems);
-        setQuotes(mergedQuotes);
-        setInvoices(mergedInvs);
-
-        if (
-          mergedInvs.length > res.data.invoices.length ||
-          mergedQuotes.length > res.data.quotes.length ||
-          mergedCusts.length > res.data.customers.length ||
-          mergedItems.length > res.data.items.length
-        ) {
-          syncLocalBillingToCloudAction({
-            customers: mergedCusts,
-            items: mergedItems,
-            quotes: mergedQuotes,
-            invoices: mergedInvs,
-          }).catch(() => {});
-        }
-      } else {
-        setCloudReady(false);
-        setCustomCustomers(localCusts);
-        setCustomItems(localItems);
-        setQuotes(localQuotes);
-        setInvoices(
-          localInvs.filter(
-            (inv) =>
-              !approvedDeleteIds.has(inv.id) && !approvedDeleteIds.has(inv.invoiceNumber)
-          )
-        );
-      }
-      setLoading(false);
+    if (taxRes && taxRes.success) {
+      setSupplierTaxProfile(taxRes.data.supplierProfile);
+      setSupplierTaxNo(taxRes.data.supplierProfile.supplierTin);
+      setPlaceOfSupply(taxRes.data.supplierProfile.defaultPlaceOfSupply || 'Weliweriya');
+      setCustomerTaxProfiles(taxRes.data.customerProfiles || {});
+      setInputVatRecords(taxRes.data.inputVatRecords || []);
     }
-    load();
-    return () => {
-      active = false;
-    };
+
+    const localReqs = safeReadLocal<ErpApprovalRequestEntity[]>(
+      LOCAL_APPROVAL_REQUESTS_KEY,
+      []
+    );
+    const reqMap = new Map<string, ErpApprovalRequestEntity>();
+    (reqRes.requests || []).forEach((r) => reqMap.set(r.id, r));
+    localReqs.forEach((r) => {
+      if (!reqMap.has(r.id)) reqMap.set(r.id, r);
+    });
+    const mergedReqs = Array.from(reqMap.values());
+    setApprovalRequests(mergedReqs);
+
+    // Match deleted invoices ONLY by exact invoiceId (never invoiceNumber, or new INV-0000001 invoices disappear on refresh)
+    const approvedDeleteIds = new Set(
+      mergedReqs
+        .filter((r) => r.requestKind === 'INVOICE_DELETE' && r.status === 'APPROVED')
+        .map((r) => r.invoiceId || r.targetId || '')
+        .filter(Boolean)
+    );
+
+    const localCusts = safeReadLocal<BillingCustomer[]>(STORAGE_KEYS.customers, []);
+    const localItems = safeReadLocal<BillingCatalogItem[]>(STORAGE_KEYS.items, []);
+    const localQuotes = safeReadLocal<BillingQuote[]>(STORAGE_KEYS.quotes, []);
+    const localInvs = safeReadLocal<BillingInvoice[]>(STORAGE_KEYS.invoices, []);
+
+    if (res.success && res.data && res.data.cloudReady) {
+      setCloudReady(true);
+      setCloudLoadError(null);
+      const mergeById = <T extends { id: string }>(cloudArr: T[], locArr: T[]): T[] => {
+        const map = new Map<string, T>();
+        cloudArr.forEach((x) => map.set(x.id, x));
+        locArr.forEach((x) => {
+          if (!map.has(x.id)) map.set(x.id, x);
+        });
+        return Array.from(map.values());
+      };
+      const mergedCusts = mergeById(res.data.customers, localCusts);
+      const mergedItems = mergeById(res.data.items, localItems);
+      const mergedQuotes = mergeById(res.data.quotes, localQuotes);
+      const mergedInvs = mergeById(res.data.invoices, localInvs).filter(
+        (inv) => !approvedDeleteIds.has(inv.id)
+      );
+
+      setCustomCustomers(mergedCusts);
+      setCustomItems(mergedItems);
+      setQuotes(mergedQuotes);
+      setInvoices(mergedInvs);
+
+      if (
+        mergedInvs.length > res.data.invoices.length ||
+        mergedQuotes.length > res.data.quotes.length ||
+        mergedCusts.length > res.data.customers.length ||
+        mergedItems.length > res.data.items.length
+      ) {
+        syncLocalBillingToCloudAction({
+          customers: mergedCusts,
+          items: mergedItems,
+          quotes: mergedQuotes,
+          invoices: mergedInvs,
+        }).catch(() => {});
+      }
+    } else {
+      setCloudReady(false);
+      setCloudLoadError(
+        res.error || 'Could not verify Supabase cloud storage — showing browser backup.'
+      );
+      setCustomCustomers(localCusts);
+      setCustomItems(localItems);
+      setQuotes(localQuotes);
+      setInvoices(localInvs.filter((inv) => !approvedDeleteIds.has(inv.id)));
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    void loadBillingBundle();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Save to localStorage as backup/local store
@@ -1319,11 +1322,18 @@ export function QuotationsManagement({
         };
 
         let saved: BillingInvoice | undefined;
+        let cloudSaveErr: string | null = null;
         try {
           const res = await saveBillingInvoiceAction(payload);
-          if (res.success && res.data) saved = res.data;
-        } catch {
-          // Fallback to local save below
+          if (res.success && res.data) {
+            saved = res.data;
+            setCloudReady(true);
+            setCloudLoadError(null);
+          } else {
+            cloudSaveErr = res.error || 'Cloud save rejected';
+          }
+        } catch (err) {
+          cloudSaveErr = err instanceof Error ? err.message : 'Cloud request failed';
         }
 
         const finalInvoice: BillingInvoice = saved || {
@@ -1352,7 +1362,14 @@ export function QuotationsManagement({
         setEditorKind(null);
         setActiveTab(isTaxInvoice ? 'taxInvoices' : 'invoices');
         setPreviewDoc({ kind: 'INVOICE', data: finalInvoice });
-        notify(`Invoice ${finalInvoice.invoiceNumber} saved successfully!`);
+        if (saved) {
+          notify(`Invoice ${finalInvoice.invoiceNumber} saved to Cloud!`);
+        } else {
+          notify(
+            `Saved in browser only (Cloud failed: ${cloudSaveErr || 'unknown error'})`,
+            'err'
+          );
+        }
       } else if (editorKind === 'QUOTE') {
         const computedStatus = (targetStatus || docStatus || 'DRAFT') as QuoteStatusType;
         const payload: Omit<BillingQuote, 'id' | 'createdAt'> & { id?: string } = {
@@ -1389,11 +1406,18 @@ export function QuotationsManagement({
         };
 
         let saved: BillingQuote | undefined;
+        let cloudQuoteErr: string | null = null;
         try {
           const res = await saveBillingQuoteAction(payload);
-          if (res.success && res.data) saved = res.data;
-        } catch {
-          // Fallback to local save below
+          if (res.success && res.data) {
+            saved = res.data;
+            setCloudReady(true);
+            setCloudLoadError(null);
+          } else {
+            cloudQuoteErr = res.error || 'Cloud save rejected';
+          }
+        } catch (err) {
+          cloudQuoteErr = err instanceof Error ? err.message : 'Cloud request failed';
         }
 
         const finalQuote: BillingQuote = saved || {
@@ -1412,7 +1436,14 @@ export function QuotationsManagement({
         setEditorKind(null);
         setActiveTab('quotes');
         setPreviewDoc({ kind: 'QUOTE', data: finalQuote });
-        notify(`Quotation ${finalQuote.quoteNumber} saved successfully!`);
+        if (saved) {
+          notify(`Quotation ${finalQuote.quoteNumber} saved to Cloud!`);
+        } else {
+          notify(
+            `Saved in browser only (Cloud failed: ${cloudQuoteErr || 'unknown error'})`,
+            'err'
+          );
+        }
       }
     } finally {
       setIsSavingDoc(false);
@@ -2306,12 +2337,19 @@ export function QuotationsManagement({
               </span>
               <span
                 className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                  cloudReady
+                  loading
+                    ? 'bg-blue-500/20 text-blue-100 border-blue-400/30'
+                    : cloudReady
                     ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30'
                     : 'bg-amber-500/20 text-amber-200 border-amber-400/30'
                 }`}
+                title={cloudLoadError || undefined}
               >
-                {cloudReady ? (
+                {loading ? (
+                  <>
+                    <Cloud className="w-3 h-3 animate-pulse" /> Connecting Cloud...
+                  </>
+                ) : cloudReady ? (
                   <>
                     <Cloud className="w-3 h-3" /> Cloud Synced
                   </>
@@ -2321,6 +2359,15 @@ export function QuotationsManagement({
                   </>
                 )}
               </span>
+              {!loading && !cloudReady && (
+                <button
+                  type="button"
+                  onClick={() => void loadBillingBundle()}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/15 hover:bg-white/25 text-white border border-white/25 cursor-pointer"
+                >
+                  Retry Cloud
+                </button>
+              )}
             </div>
             <h2 className="text-xl sm:text-2xl font-black tracking-tight">
               Invoices, Gazette Tax Invoices &amp; Quotations

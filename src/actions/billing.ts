@@ -802,15 +802,19 @@ export async function saveBillingQuoteAction(
         createdAt: new Date().toISOString(),
       };
       const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
-      if (store.cloudReady) {
-        const list = store.data.quotes || [];
-        const exists = list.some((q) => q.id === savedQuote.id);
-        await writeCloudLedger(BILLING_CLOUD_KEY, {
-          ...store.data,
-          quotes: exists
-            ? list.map((q) => (q.id === savedQuote.id ? savedQuote : q))
-            : [savedQuote, ...list],
-        });
+      if (!store.cloudReady) {
+        return { success: false, error: 'Cloud billing storage is unavailable right now.' };
+      }
+      const list = store.data.quotes || [];
+      const exists = list.some((q) => q.id === savedQuote.id);
+      const wrote = await writeCloudLedger(BILLING_CLOUD_KEY, {
+        ...store.data,
+        quotes: exists
+          ? list.map((q) => (q.id === savedQuote.id ? savedQuote : q))
+          : [savedQuote, ...list],
+      });
+      if (!wrote) {
+        return { success: false, error: 'Failed to write quotation to cloud storage.' };
       }
       return { success: true, data: savedQuote };
     }
@@ -972,15 +976,19 @@ export async function saveBillingInvoiceAction(
         createdAt: new Date().toISOString(),
       };
       const store = await readCloudLedger<CloudBillingStore>(BILLING_CLOUD_KEY, EMPTY_CLOUD_BILLING);
-      if (store.cloudReady) {
-        const list = store.data.invoices || [];
-        const exists = list.some((i) => i.id === savedInvoice.id);
-        await writeCloudLedger(BILLING_CLOUD_KEY, {
-          ...store.data,
-          invoices: exists
-            ? list.map((i) => (i.id === savedInvoice.id ? savedInvoice : i))
-            : [savedInvoice, ...list],
-        });
+      if (!store.cloudReady) {
+        return { success: false, error: 'Cloud billing storage is unavailable right now.' };
+      }
+      const list = store.data.invoices || [];
+      const exists = list.some((i) => i.id === savedInvoice.id);
+      const wrote = await writeCloudLedger(BILLING_CLOUD_KEY, {
+        ...store.data,
+        invoices: exists
+          ? list.map((i) => (i.id === savedInvoice.id ? savedInvoice : i))
+          : [savedInvoice, ...list],
+      });
+      if (!wrote) {
+        return { success: false, error: 'Failed to write invoice to cloud storage.' };
       }
       await recordAuditLog({
         actor: {

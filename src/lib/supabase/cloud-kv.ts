@@ -28,18 +28,13 @@ export async function readCloudLedger<T>(
   key: string,
   fallback: T
 ): Promise<{ cloudReady: boolean; data: T }> {
-  const ready = await ensureCloudBucket();
-  if (!ready) return { cloudReady: false, data: fallback };
-
-  try {
-    // Use cache-busted direct Storage REST URL with cache: 'no-store' so Cloudflare CDN
-    // never serves a stale snapshot right after an item is deleted or updated.
+  const fetchDirect = async () => {
     const cb = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const directUrl = `${supabaseUrl}/storage/v1/object/${CLOUD_LEDGER_BUCKET}/ledgers/${encodeURIComponent(
       key
     )}.json?cb=${cb}`;
 
-    const res = await fetch(directUrl, {
+    return fetch(directUrl, {
       method: 'GET',
       headers: {
         apikey: supabaseServiceKey,
@@ -49,7 +44,21 @@ export async function readCloudLedger<T>(
       },
       cache: 'no-store',
     });
+  };
 
+  try {
+    let res = await fetchDirect();
+    if (res.ok) {
+      bucketVerified = true;
+      const text = await res.text();
+      if (!text.trim()) return { cloudReady: true, data: fallback };
+      return { cloudReady: true, data: JSON.parse(text) as T };
+    }
+
+    const ready = await ensureCloudBucket();
+    if (!ready) return { cloudReady: false, data: fallback };
+
+    res = await fetchDirect();
     if (!res.ok) {
       return { cloudReady: true, data: fallback };
     }
