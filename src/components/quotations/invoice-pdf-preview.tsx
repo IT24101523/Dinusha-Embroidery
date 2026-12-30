@@ -882,6 +882,7 @@ export function DocumentPreviewModal({
                   className="w-full px-2.5 py-1.5 rounded-xl bg-white text-slate-900 text-xs font-bold outline-none cursor-pointer"
                 >
                   <option value="Cash">Cash</option>
+                  <option value="Bank Draft">Bank Draft</option>
                   <option value="Bank Transfer">Bank Transfer</option>
                   <option value="Cheque">Cheque</option>
                   <option value="Card / Online">Card / Online</option>

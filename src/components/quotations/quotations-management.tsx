@@ -902,7 +902,7 @@ export function QuotationsManagement({
     );
     setCustomerEmail(prefillQuote?.customerEmail || defaultCust?.email || '');
     setShippingAddress('');
-    setPaymentMethod(autoIsTax ? 'Bank Transfer' : 'Cash');
+    setPaymentMethod(autoIsTax ? 'Bank Draft' : 'Cash');
     setPaymentReference('');
     setPaymentTerms('Due On Receipt');
     setDueOrExpiryDate(todayIso);
@@ -1024,7 +1024,9 @@ export function QuotationsManagement({
     setShippingAddress(inv.shippingAddress);
     setCustomerPhone(inv.customerPhone || '');
     setCustomerEmail(inv.customerEmail || '');
-    setPaymentMethod(inv.paymentMethod || 'Cash');
+    setPaymentMethod(
+      inv.paymentMethod === 'Bank Transfer' ? 'Bank Draft' : inv.paymentMethod || 'Cash'
+    );
     setPaymentReference(inv.paymentReference || '');
     setDocDate(inv.invoiceDate);
     setPaymentTerms(inv.paymentTerms);
@@ -5077,6 +5079,7 @@ export function QuotationsManagement({
                               className="w-full p-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-800 cursor-pointer"
                             >
                               <option value="Cash">Cash</option>
+                              <option value="Bank Draft">Bank Draft</option>
                               <option value="Bank Transfer">Bank Transfer</option>
                               <option value="Cheque">Cheque</option>
                               <option value="Card / Online">Card / Online</option>

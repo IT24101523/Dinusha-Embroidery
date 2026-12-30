@@ -365,11 +365,13 @@ export function downloadGazetteTaxInvoicePdf(
   pdf.text(wordsLines, marginX + 2.5, y + 5.8);
   y += wordsH + 2.5;
 
+  const rawPaymentMethod =
+    inv.paymentMethod === 'Bank Transfer' ? 'Bank Draft' : inv.paymentMethod || 'Bank Draft';
   pdf.rect(marginX, y, contentW, 9.5);
   pdf.setFont('helvetica', 'normal');
   pdf.text(
     `Mode of Payment:*  ${[
-      inv.paymentMethod || 'Bank Transfer',
+      rawPaymentMethod,
       inv.paymentReference ? `(Ref: ${inv.paymentReference})` : '',
     ]
       .filter(Boolean)
@@ -379,15 +381,12 @@ export function downloadGazetteTaxInvoicePdf(
   );
   y += 12;
 
-  // LKR Equivalent & USD Remittance Box (clean, normal weight)
-  if (calc.isForeign || (inv.usdBankDetails || '').trim()) {
-    const remitLines = [
-      calc.isForeign
-        ? `LKR Equivalent: Rs. ${fmtLkrNum(calc.totalInclVatLkr)}  (1 ${calc.currency} = Rs. ${calc.fx.toFixed(2)})`
-        : '',
-      inv.usdBankDetails ? `Bank / USD Account: ${inv.usdBankDetails}` : '',
-    ].filter(Boolean);
-    const wrappedRemit = pdf.splitTextToSize(remitLines.join('\n'), contentW - 5);
+  // Optional USD Bank Account details only (when configured)
+  if ((inv.usdBankDetails || '').trim()) {
+    const wrappedRemit = pdf.splitTextToSize(
+      `Bank / USD Account: ${inv.usdBankDetails}`,
+      contentW - 5
+    );
     const rH = Math.max(9.5, wrappedRemit.length * 4 + 4.5);
     if (y + rH > pageH - 22) {
       pdf.addPage();
@@ -653,7 +652,9 @@ export function GazetteTaxInvoicePreview({
         <span>Mode of Payment:*</span>{' '}
         <span className="ml-1">
           {[
-            inv.paymentMethod || 'Bank Transfer',
+            inv.paymentMethod === 'Bank Transfer'
+              ? 'Bank Draft'
+              : inv.paymentMethod || 'Bank Draft',
             inv.paymentReference ? `(Ref: ${inv.paymentReference})` : '',
           ]
             .filter(Boolean)
@@ -661,22 +662,10 @@ export function GazetteTaxInvoicePreview({
         </span>
       </div>
 
-      {/* LKR Equivalent & Bank Details Box (clean, unbolded) */}
-      {(calc.isForeign || (inv.usdBankDetails || '').trim()) && (
-        <div className="border border-black px-2.5 py-2 space-y-1">
-          {calc.isForeign && (
-            <div>
-              <span>LKR Equivalent: Rs. {fmtLkrNum(calc.totalInclVatLkr)}</span>{' '}
-              <span className="ml-1">
-                (1 {calc.currency} = Rs. {calc.fx.toFixed(2)})
-              </span>
-            </div>
-          )}
-          {(inv.usdBankDetails || '').trim() && (
-            <div className="whitespace-pre-line">
-              <span>Bank / USD Account: {inv.usdBankDetails}</span>
-            </div>
-          )}
+      {/* Optional Bank / USD Account Box (only if configured) */}
+      {(inv.usdBankDetails || '').trim() && (
+        <div className="border border-black px-2.5 py-2 whitespace-pre-line">
+          <span>Bank / USD Account: {inv.usdBankDetails}</span>
         </div>
       )}
 
