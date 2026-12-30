@@ -56,6 +56,7 @@ import {
   isValidTin9,
   normalizeCustomerTaxKey,
   normalizeTin9,
+  numberToCurrencyWords,
   numberToLkrWords,
   round2,
 } from '@/lib/tax-invoice-utils';
@@ -338,6 +339,14 @@ export function QuotationsManagement({
 
   const editorDialogRef = useRef<HTMLDialogElement>(null);
   const paidReqDialogRef = useRef<HTMLDialogElement>(null);
+  const deleteConfirmDialogRef = useRef<HTMLDialogElement>(null);
+
+  const [pendingDeleteDoc, setPendingDeleteDoc] = useState<
+    | { kind: 'INVOICE'; inv: BillingInvoice }
+    | { kind: 'QUOTE'; qt: BillingQuote }
+    | null
+  >(null);
+  const [isDeletingDoc, setIsDeletingDoc] = useState(false);
 
   // Admin Approval Requests state for Paid Invoices
   const [approvalRequests, setApprovalRequests] = useState<ErpApprovalRequestEntity[]>([]);
@@ -386,6 +395,17 @@ export function QuotationsManagement({
       dlg.close();
     }
   }, [paidInvoiceRequestTarget]);
+
+  useEffect(() => {
+    const dlg = deleteConfirmDialogRef.current;
+    if (!dlg) return;
+    dlg.setAttribute('closedby', 'any');
+    if (pendingDeleteDoc && !dlg.open) {
+      dlg.showModal();
+    } else if (!pendingDeleteDoc && dlg.open) {
+      dlg.close();
+    }
+  }, [pendingDeleteDoc]);
 
   const notify = (text: string, tone: 'ok' | 'err' = 'ok') => {
     setToastMsg({ text, tone });
@@ -1223,7 +1243,11 @@ export function QuotationsManagement({
       supplierTaxProfile.defaultVatRate ||
       18;
     const totalInLkr = round2(editorTotals.totalAmount * (docCurrency === 'LKR' ? 1 : parsedFx || 1));
-    const wordsLkr = isTaxInvoice ? numberToLkrWords(totalInLkr) : undefined;
+    const wordsLkr = isTaxInvoice
+      ? docCurrency === 'LKR'
+        ? numberToLkrWords(totalInLkr)
+        : numberToCurrencyWords(editorTotals.totalAmount, docCurrency)
+      : undefined;
 
     setIsSavingDoc(true);
 
@@ -1767,14 +1791,12 @@ export function QuotationsManagement({
     notify(`Invoice ${inv.invoiceNumber} marked as SENT!`);
   };
 
-  const handleDeleteInvoice = async (inv: BillingInvoice) => {
+  const handleDeleteInvoice = (inv: BillingInvoice) => {
     if (isInvoicePaid(inv)) {
       notify('Paid invoices cannot be deleted.', 'err');
       return;
     }
-    setInvoices((prev) => prev.filter((i) => i.id !== inv.id));
-    await deleteBillingDocumentAction('billing_invoices', inv.id);
-    notify(`Deleted invoice ${inv.invoiceNumber}`);
+    setPendingDeleteDoc({ kind: 'INVOICE', inv });
   };
 
   const handleSubmitPaidInvoiceApprovalRequest = async (e: React.FormEvent) => {
@@ -1848,10 +1870,44 @@ export function QuotationsManagement({
     );
   };
 
-  const handleDeleteQuote = async (qt: BillingQuote) => {
-    setQuotes((prev) => prev.filter((q) => q.id !== qt.id));
-    await deleteBillingDocumentAction('billing_quotes', qt.id);
-    notify(`Deleted quote ${qt.quoteNumber}`);
+  const handleDeleteQuote = (qt: BillingQuote) => {
+    setPendingDeleteDoc({ kind: 'QUOTE', qt });
+  };
+
+  const handleConfirmDeleteDoc = async () => {
+    if (!pendingDeleteDoc || isDeletingDoc) return;
+    setIsDeletingDoc(true);
+    try {
+      if (pendingDeleteDoc.kind === 'INVOICE') {
+        const inv = pendingDeleteDoc.inv;
+        const res = await deleteBillingDocumentAction('billing_invoices', inv.id);
+        if (!res.success) {
+          notify(res.error || `Failed to delete invoice ${inv.invoiceNumber}`, 'err');
+          return;
+        }
+        setInvoices((prev) => prev.filter((i) => i.id !== inv.id));
+        if (previewDoc?.kind === 'INVOICE' && previewDoc.data.id === inv.id) {
+          setPreviewDoc(null);
+        }
+        setPendingDeleteDoc(null);
+        notify(`Deleted invoice ${inv.invoiceNumber}`);
+      } else {
+        const qt = pendingDeleteDoc.qt;
+        const res = await deleteBillingDocumentAction('billing_quotes', qt.id);
+        if (!res.success) {
+          notify(res.error || `Failed to delete quotation ${qt.quoteNumber}`, 'err');
+          return;
+        }
+        setQuotes((prev) => prev.filter((q) => q.id !== qt.id));
+        if (previewDoc?.kind === 'QUOTE' && previewDoc.data.id === qt.id) {
+          setPreviewDoc(null);
+        }
+        setPendingDeleteDoc(null);
+        notify(`Deleted quote ${qt.quoteNumber}`);
+      }
+    } finally {
+      setIsDeletingDoc(false);
+    }
   };
 
   const resetCustomerForm = () => {
@@ -5382,6 +5438,101 @@ export function QuotationsManagement({
             </div>
           </form>
         )}
+      </dialog>
+
+      {/* DELETE CONFIRMATION MODAL (INVOICES, TAX INVOICES & QUOTATIONS) */}
+      <dialog
+        ref={deleteConfirmDialogRef}
+        aria-labelledby="billing-delete-confirm-title"
+        onClose={() => {
+          if (!isDeletingDoc) setPendingDeleteDoc(null);
+        }}
+        className="m-auto w-[min(28rem,calc(100vw-2rem))] rounded-2xl border border-rose-200/90 bg-white p-0 shadow-2xl text-slate-900 backdrop:bg-slate-950/60 backdrop:backdrop-blur-xs"
+      >
+        {pendingDeleteDoc && (() => {
+          const isInv = pendingDeleteDoc.kind === 'INVOICE';
+          const doc = isInv ? pendingDeleteDoc.inv : pendingDeleteDoc.qt;
+          const docNumber = isInv
+            ? pendingDeleteDoc.inv.invoiceNumber
+            : pendingDeleteDoc.qt.quoteNumber;
+          const docLabel = isInv
+            ? pendingDeleteDoc.inv.isTaxInvoice
+              ? 'Tax Invoice'
+              : 'Invoice'
+            : 'Quotation';
+          const docCur = normalizeBillingCurrency(doc.currency || doc.lineItems[0]?.currency);
+          return (
+            <div className="flex flex-col overflow-hidden rounded-2xl">
+              <div className="bg-gradient-to-r from-slate-900 via-rose-950 to-slate-900 text-white p-5 flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-400/35 text-rose-300 flex items-center justify-center shrink-0">
+                    <Trash2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 id="billing-delete-confirm-title" className="text-base font-bold text-white">
+                      Delete {docLabel}?
+                    </h3>
+                    <p className="text-xs text-rose-200/90 mt-0.5">
+                      Please confirm before permanently removing this record
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isDeletingDoc}
+                  onClick={() => setPendingDeleteDoc(null)}
+                  aria-label="Close delete confirmation"
+                  className="p-1.5 rounded-lg text-slate-300 hover:bg-white/15 hover:text-white transition cursor-pointer disabled:opacity-50"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-3 text-xs text-slate-800">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-extrabold text-[10px] uppercase">
+                      {docLabel}
+                    </span>
+                    <span className="font-mono text-slate-500">
+                      {isInv ? pendingDeleteDoc.inv.invoiceDate : pendingDeleteDoc.qt.quoteDate}
+                    </span>
+                  </div>
+                  <div className="text-sm font-black text-slate-900">
+                    {docNumber} — {doc.customerName}
+                  </div>
+                  <div className="font-mono font-bold text-slate-700">
+                    Amount: {formatMoney(doc.totalAmount, docCur)}
+                  </div>
+                </div>
+
+                <p className="text-slate-600 leading-relaxed">
+                  Are you sure you want to permanently delete <strong>{docNumber}</strong>? This cannot be undone.
+                </p>
+              </div>
+
+              <div className="bg-slate-50 border-t border-slate-200 px-5 py-3.5 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  autoFocus
+                  disabled={isDeletingDoc}
+                  onClick={() => setPendingDeleteDoc(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  Cancel (Keep)
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeletingDoc}
+                  onClick={() => void handleConfirmDeleteDoc()}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow-xs transition cursor-pointer disabled:opacity-50"
+                >
+                  {isDeletingDoc ? 'Deleting...' : `Yes, Delete ${docLabel}`}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </dialog>
 
       {/* TOAST NOTIFICATION */}

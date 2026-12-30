@@ -8,13 +8,14 @@ import {
   DEFAULT_SUPPLIER_TAX_PROFILE,
   formatGazetteDateMmDdYyyy,
   normalizeTin9,
-  numberToLkrWords,
+  numberToCurrencyWords,
   round2,
 } from '@/lib/tax-invoice-utils';
 
 export function computeTaxInvoiceBreakdownLkr(inv: BillingInvoice) {
   const cur = String(inv.currency || inv.lineItems[0]?.currency || 'LKR').toUpperCase();
-  const fx = cur === 'LKR' ? 1 : Number(inv.exchangeRateLkr) > 0 ? Number(inv.exchangeRateLkr) : 1;
+  const isForeign = cur !== 'LKR';
+  const fx = !isForeign ? 1 : Number(inv.exchangeRateLkr) > 0 ? Number(inv.exchangeRateLkr) : 1;
 
   const lines = inv.lineItems.map((line, idx) => {
     const qty = Number(line.qty) || 0;
@@ -23,6 +24,7 @@ export function computeTaxInvoiceBreakdownLkr(inv: BillingInvoice) {
     const baseForeign = round2(qty * rateForeign);
     const baseLkr = round2(baseForeign * fx);
     const vatPct = Number(line.taxPercent) || 0;
+    const vatForeign = round2((baseForeign * vatPct) / 100);
     const vatLkr = round2((baseLkr * vatPct) / 100);
     return {
       idx: idx + 1,
@@ -35,27 +37,44 @@ export function computeTaxInvoiceBreakdownLkr(inv: BillingInvoice) {
       baseForeign,
       baseLkr,
       vatPct,
+      vatForeign,
       vatLkr,
     };
   });
 
-  const subTotalForeign = lines.reduce((s, l) => s + l.baseForeign, 0);
+  const subTotalForeign = round2(lines.reduce((s, l) => s + l.baseForeign, 0));
   const subTotalLkr = round2(lines.reduce((s, l) => s + l.baseLkr, 0));
 
-  const discForeign =
+  const discForeign = round2(
     inv.discountType === 'PERCENT'
       ? (subTotalForeign * (Number(inv.discountValue) || 0)) / 100
-      : Number(inv.discountValue) || 0;
+      : Number(inv.discountValue) || 0
+  );
   const discLkr = round2(discForeign * fx);
-  const shipLkr = round2((Number(inv.shippingCharges) || 0) * fx);
-  const adjLkr = round2((Number(inv.adjustmentAmount) || 0) * fx);
+  const shipForeign = round2(Number(inv.shippingCharges) || 0);
+  const shipLkr = round2(shipForeign * fx);
+  const adjForeign = round2(Number(inv.adjustmentAmount) || 0);
+  const adjLkr = round2(adjForeign * fx);
 
+  const totalValueSupplyForeign = round2(
+    Math.max(0, subTotalForeign - discForeign + shipForeign + adjForeign)
+  );
   const totalValueSupplyLkr = round2(Math.max(0, subTotalLkr - discLkr + shipLkr + adjLkr));
+
+  const rawVatSumForeign = round2(lines.reduce((s, l) => s + l.vatForeign, 0));
   const rawVatSumLkr = round2(lines.reduce((s, l) => s + l.vatLkr, 0));
   const vatRate =
     Number.isFinite(Number(inv.vatRate)) && Number(inv.vatRate) > 0
       ? Number(inv.vatRate)
       : lines.find((l) => l.vatPct > 0)?.vatPct || 18;
+
+  const vatAmountForeign =
+    rawVatSumForeign > 0
+      ? discForeign === 0 && shipForeign === 0 && adjForeign === 0
+        ? rawVatSumForeign
+        : round2((totalValueSupplyForeign * vatRate) / 100)
+      : round2((totalValueSupplyForeign * vatRate) / 100);
+
   const vatAmountLkr =
     rawVatSumLkr > 0
       ? discLkr === 0 && shipLkr === 0 && adjLkr === 0
@@ -63,17 +82,25 @@ export function computeTaxInvoiceBreakdownLkr(inv: BillingInvoice) {
         : round2((totalValueSupplyLkr * vatRate) / 100)
       : round2((totalValueSupplyLkr * vatRate) / 100);
 
+  const totalInclVatForeign = round2(totalValueSupplyForeign + vatAmountForeign);
   const totalInclVatLkr = round2(totalValueSupplyLkr + vatAmountLkr);
-  const totalForeign = round2(Number(inv.totalAmount) || totalInclVatLkr / fx);
+  const totalForeign = round2(Number(inv.totalAmount) || totalInclVatForeign);
 
-  const amountInWords =
-    (inv.amountInWords || '').trim() || numberToLkrWords(totalInclVatLkr);
+  const storedWords = (inv.amountInWords || '').trim();
+  const amountInWords = isForeign
+    ? !storedWords || storedWords.startsWith('Sri Lankan Rupees')
+      ? numberToCurrencyWords(totalInclVatForeign, cur)
+      : storedWords
+    : storedWords || numberToCurrencyWords(totalInclVatLkr, 'LKR');
 
   return {
     currency: cur,
     fx,
-    isForeign: cur !== 'LKR',
+    isForeign,
     lines,
+    totalValueSupplyForeign,
+    vatAmountForeign,
+    totalInclVatForeign,
     totalValueSupplyLkr,
     vatRate,
     vatAmountLkr,
@@ -206,10 +233,7 @@ export function downloadGazetteTaxInvoicePdf(
     inv.orderNumber ? `Ref/Style: ${inv.orderNumber}` : '',
     inv.subject ? inv.subject : '',
     calc.isForeign
-      ? `FX Ref: ${calc.currency} ${calc.totalForeign.toLocaleString(undefined, {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2,
-        })} (1 ${calc.currency} = Rs. ${calc.fx.toFixed(2)})`
+      ? `Currency: ${calc.currency} (1 ${calc.currency} = Rs. ${calc.fx.toFixed(2)})`
       : '',
     inv.customerNotes || '',
   ].filter(Boolean);
@@ -225,13 +249,18 @@ export function downloadGazetteTaxInvoicePdf(
   pdf.text(addLines, marginX + 2.5, y + 5);
   y += addBoxH + 3;
 
+  const docCurPrefix = calc.isForeign ? `${calc.currency} ` : 'Rs. ';
+  const displaySupplyTotal = calc.isForeign ? calc.totalValueSupplyForeign : calc.totalValueSupplyLkr;
+  const displayVatTotal = calc.isForeign ? calc.vatAmountForeign : calc.vatAmountLkr;
+  const displayGrandTotal = calc.isForeign ? calc.totalInclVatForeign : calc.totalInclVatLkr;
+
   // Gazette Specimen 5-Column Line Items Table (Page 4 EOG 03-0219)
   const tableBody: unknown[][] = calc.lines.map((l) => [
     l.ref,
     l.description,
     `${l.qty.toLocaleString()} ${l.unit}`,
-    fmtLkrNum(l.rateLkr),
-    fmtLkrNum(l.baseLkr),
+    fmtLkrNum(calc.isForeign ? l.rateForeign : l.rateLkr),
+    fmtLkrNum(calc.isForeign ? l.baseForeign : l.baseLkr),
   ]);
 
   // Balance single A4 page proportions cleanly with 6 item grid rows when <= 6 items
@@ -248,7 +277,7 @@ export function downloadGazetteTaxInvoicePdf(
       styles: { fontStyle: 'normal', halign: 'left' },
     },
     {
-      content: `Rs. ${fmtLkrNum(calc.totalValueSupplyLkr)}`,
+      content: `${docCurPrefix}${fmtLkrNum(displaySupplyTotal)}`,
       styles: { fontStyle: 'bold', halign: 'right' },
     },
   ]);
@@ -259,7 +288,7 @@ export function downloadGazetteTaxInvoicePdf(
       styles: { fontStyle: 'normal', halign: 'left' },
     },
     {
-      content: `Rs. ${fmtLkrNum(calc.vatAmountLkr)}`,
+      content: `${docCurPrefix}${fmtLkrNum(displayVatTotal)}`,
       styles: { fontStyle: 'bold', halign: 'right' },
     },
   ]);
@@ -270,7 +299,7 @@ export function downloadGazetteTaxInvoicePdf(
       styles: { fontStyle: 'bold', halign: 'left' },
     },
     {
-      content: `Rs. ${fmtLkrNum(calc.totalInclVatLkr)}`,
+      content: `${docCurPrefix}${fmtLkrNum(displayGrandTotal)}`,
       styles: { fontStyle: 'bold', halign: 'right' },
     },
   ]);
@@ -283,8 +312,8 @@ export function downloadGazetteTaxInvoicePdf(
         'Reference*',
         'Description of Goods or Services',
         'Quantity',
-        'Unit\nPrice',
-        'Amount\nExcluding VAT\n(Rs.)',
+        calc.isForeign ? `Unit\nPrice (${calc.currency})` : 'Unit\nPrice',
+        `Amount\nExcluding VAT\n(${calc.isForeign ? calc.currency : 'Rs.'})`,
       ],
     ],
     body: tableBody as string[][],
@@ -350,28 +379,26 @@ export function downloadGazetteTaxInvoicePdf(
   );
   y += 12;
 
-  // USD Payment Account & Remittance Box (if foreign currency order & bank details configured)
+  // LKR Equivalent & USD Remittance Box (clean, normal weight)
   if (calc.isForeign || (inv.usdBankDetails || '').trim()) {
     const remitLines = [
       calc.isForeign
-        ? `Foreign Currency Settlement Equivalent (${calc.currency}): ${calc.currency} ${calc.totalForeign.toLocaleString(
-            undefined,
-            { minimumFractionDigits: 2, maximumFractionDigits: 2 }
-          )}  (Rate: 1 ${calc.currency} = Rs. ${calc.fx.toFixed(2)})`
+        ? `LKR Equivalent: Rs. ${fmtLkrNum(calc.totalInclVatLkr)}  (1 ${calc.currency} = Rs. ${calc.fx.toFixed(2)})`
         : '',
-      inv.usdBankDetails ? `USD Remittance Bank Account: ${inv.usdBankDetails}` : '',
+      inv.usdBankDetails ? `Bank / USD Account: ${inv.usdBankDetails}` : '',
     ].filter(Boolean);
     const wrappedRemit = pdf.splitTextToSize(remitLines.join('\n'), contentW - 5);
-    const rH = Math.max(9, wrappedRemit.length * 4 + 4);
+    const rH = Math.max(9.5, wrappedRemit.length * 4 + 4.5);
     if (y + rH > pageH - 22) {
       pdf.addPage();
       y = 16;
     }
-    pdf.setFillColor(248, 250, 252);
-    pdf.rect(marginX, y, contentW, rH, 'FD');
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(8);
-    pdf.text(wrappedRemit, marginX + 2.5, y + 4.8);
+    pdf.setDrawColor(15, 23, 42);
+    pdf.setLineWidth(0.3);
+    pdf.rect(marginX, y, contentW, rH);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(8.5);
+    pdf.text(wrappedRemit, marginX + 2.5, y + 5.8);
     y += rH + 4;
   }
 
@@ -423,6 +450,10 @@ export function GazetteTaxInvoicePreview({
     ? 'min-h-[680px]'
     : 'min-h-[1035px] print:min-h-[268mm]';
   const emptyFillerCount = Math.max(0, (inline ? 4 : 6) - calc.lines.length);
+  const docCurPrefix = calc.isForeign ? `${calc.currency} ` : 'Rs. ';
+  const displaySupplyTotal = calc.isForeign ? calc.totalValueSupplyForeign : calc.totalValueSupplyLkr;
+  const displayVatTotal = calc.isForeign ? calc.vatAmountForeign : calc.vatAmountLkr;
+  const displayGrandTotal = calc.isForeign ? calc.totalInclVatForeign : calc.totalInclVatLkr;
 
   return (
     <div
@@ -521,9 +552,7 @@ export function GazetteTaxInvoicePreview({
             inv.orderNumber ? `Style/Order: ${inv.orderNumber}` : '',
             inv.subject || '',
             calc.isForeign
-              ? `FX Ref: ${calc.currency} ${calc.totalForeign.toLocaleString(undefined, {
-                  minimumFractionDigits: 2,
-                })} (1 ${calc.currency} = Rs. ${calc.fx.toFixed(2)})`
+              ? `Currency: ${calc.currency} (1 ${calc.currency} = Rs. ${calc.fx.toFixed(2)})`
               : '',
             inv.customerNotes || '',
           ]
@@ -549,14 +578,14 @@ export function GazetteTaxInvoicePreview({
               <th className="border border-black px-2 py-2 text-center font-bold w-24 align-top">
                 Unit
                 <br />
-                Price
+                Price{calc.isForeign ? ` (${calc.currency})` : ''}
               </th>
               <th className="border border-black px-2 py-2 text-center font-bold w-36 align-top">
                 Amount
                 <br />
                 Excluding VAT
                 <br />
-                (Rs.)
+                ({calc.isForeign ? calc.currency : 'Rs.'})
               </th>
             </tr>
           </thead>
@@ -566,20 +595,15 @@ export function GazetteTaxInvoicePreview({
                 <td className="border border-black px-2 py-1.5 text-center">{l.ref}</td>
                 <td className="border border-black px-2 py-1.5">
                   <div>{l.description}</div>
-                  {calc.isForeign && (
-                    <div className="font-sans text-[10px] text-slate-600">
-                      Orig: {calc.currency} {l.rateForeign.toFixed(2)} • VAT {l.vatPct}%
-                    </div>
-                  )}
                 </td>
                 <td className="border border-black px-2 py-1.5 text-center">
                   {l.qty.toLocaleString()} {l.unit}
                 </td>
                 <td className="border border-black px-2 py-1.5 text-right tabular-nums">
-                  {fmtLkrNum(l.rateLkr)}
+                  {fmtLkrNum(calc.isForeign ? l.rateForeign : l.rateLkr)}
                 </td>
                 <td className="border border-black px-2 py-1.5 text-right tabular-nums">
-                  {fmtLkrNum(l.baseLkr)}
+                  {fmtLkrNum(calc.isForeign ? l.baseForeign : l.baseLkr)}
                 </td>
               </tr>
             ))}
@@ -597,7 +621,7 @@ export function GazetteTaxInvoicePreview({
                 Total Value of Supply:
               </td>
               <td className="border border-black px-2 py-1.5 text-right font-bold tabular-nums">
-                Rs. {fmtLkrNum(calc.totalValueSupplyLkr)}
+                {docCurPrefix}{fmtLkrNum(displaySupplyTotal)}
               </td>
             </tr>
             <tr>
@@ -605,7 +629,7 @@ export function GazetteTaxInvoicePreview({
                 VAT Amount (Total Value of Supply @ {calc.vatRate}% Rate)
               </td>
               <td className="border border-black px-2 py-1.5 text-right font-bold tabular-nums">
-                Rs. {fmtLkrNum(calc.vatAmountLkr)}
+                {docCurPrefix}{fmtLkrNum(displayVatTotal)}
               </td>
             </tr>
             <tr>
@@ -613,7 +637,7 @@ export function GazetteTaxInvoicePreview({
                 Total Amount/consideration including VAT:
               </td>
               <td className="border border-black px-2 py-1.5 text-right font-bold tabular-nums">
-                Rs. {fmtLkrNum(calc.totalInclVatLkr)}
+                {docCurPrefix}{fmtLkrNum(displayGrandTotal)}
               </td>
             </tr>
           </tbody>
@@ -637,33 +661,20 @@ export function GazetteTaxInvoicePreview({
         </span>
       </div>
 
-      {/* Dual-Currency Foreign Settlement Box (when USD / Foreign Order OR USD Bank Details set) */}
+      {/* LKR Equivalent & Bank Details Box (clean, unbolded) */}
       {(calc.isForeign || (inv.usdBankDetails || '').trim()) && (
-        <div className="font-sans border border-blue-900 bg-blue-50/40 p-3 rounded space-y-1 text-xs">
+        <div className="border border-black px-2.5 py-2 space-y-1">
           {calc.isForeign && (
-            <div className="font-bold text-blue-950">
-              USD / Foreign Currency Settlement Equivalent ({calc.currency} Payable):{' '}
-              <span className="font-mono font-black">
-                {calc.currency}{' '}
-                {calc.totalForeign.toLocaleString(undefined, {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
-              </span>{' '}
-              <span className="font-normal text-[11px]">
-                (Rate Applied: 1 {calc.currency} = LKR {calc.fx.toFixed(2)} • Balance Due:{' '}
-                {calc.currency}{' '}
-                {Number(inv.balanceDue || 0).toLocaleString(undefined, {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
-                )
+            <div>
+              <span>LKR Equivalent: Rs. {fmtLkrNum(calc.totalInclVatLkr)}</span>{' '}
+              <span className="ml-1">
+                (1 {calc.currency} = Rs. {calc.fx.toFixed(2)})
               </span>
             </div>
           )}
           {(inv.usdBankDetails || '').trim() && (
-            <div className="text-[11px] text-slate-800 whitespace-pre-line">
-              <span className="font-bold">Bank / USD Account Details:</span> {inv.usdBankDetails}
+            <div className="whitespace-pre-line">
+              <span>Bank / USD Account: {inv.usdBankDetails}</span>
             </div>
           )}
         </div>

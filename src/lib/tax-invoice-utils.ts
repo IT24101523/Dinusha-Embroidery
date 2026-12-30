@@ -225,3 +225,24 @@ export function numberToLkrWords(amountLkr: number): string {
   }
   return `Sri Lankan Rupees ${rupeeWords} Only`;
 }
+
+export function numberToCurrencyWords(amount: number, currency: string): string {
+  const cur = String(currency || 'LKR').toUpperCase();
+  if (cur === 'LKR') return numberToLkrWords(amount);
+
+  const safe = round2(Math.max(0, Number(amount) || 0));
+  const whole = Math.floor(safe);
+  const subUnits = Math.round((safe - whole) * 100);
+  const wholeWords = integerToEnglishWords(whole);
+
+  const labels: Record<string, { major: string; minor: string }> = {
+    USD: { major: 'US Dollars', minor: 'Cents' },
+    EUR: { major: 'Euros', minor: 'Cents' },
+    GBP: { major: 'British Pounds', minor: 'Pence' },
+  };
+  const unit = labels[cur] || { major: cur, minor: 'Cents' };
+  if (subUnits > 0) {
+    return `${unit.major} ${wholeWords} and ${unit.minor} ${integerToEnglishWords(subUnits)} Only`;
+  }
+  return `${unit.major} ${wholeWords} Only`;
+}
